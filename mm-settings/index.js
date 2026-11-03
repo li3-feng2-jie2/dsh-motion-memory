@@ -11,6 +11,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
 // "cannot get property webServer without inject"，改由本模块直接注册 webServer 路由
 // 并复刻 client-request/server-response 协议（详见模块头注释）。
 import { registerRpcChannel } from '../motion-memory-modules/rpc-route.mjs'
+import { CONFIG_KEYS, writeFileAtomicSync } from '../motion-memory-modules/core.mjs'
 
 export const name = 'mm-settings'
 export const inject = ['fs', 'connection', 'motionMemoryApi']
@@ -252,7 +253,7 @@ export function apply(ctx) {
       try {
         const idx = pc.lastIndexOf('/')
         if (idx > 0) mkdirSync(pc.slice(0, idx), { recursive: true })
-        writeFileSync(pc, JSON.stringify(c, null, 1), 'utf8')
+        writeFileAtomicSync(pc, JSON.stringify(c, null, 1))
         return
       } catch (e) {
         console.error('mm-settings: 写固定位配置失败 ' + pc + ': ' + (e && e.message))
@@ -720,7 +721,7 @@ export function apply(ctx) {
         state.modelsCache = null // 模型相关配置可能已变，失效 models 缓存
         const c = await readCfg()
         let changed = false
-        const baseKeys = ['enabled', 'inject', 'injectLimitBytes', 'root', 'recentOverviewN', 'archiveDays', 'cascadeDepth', 'queryHistoryN', 'updateHistoryN', 'historyPageSize', 'decayDays', 'activeNotify', 'queryOtherAgents', 'readTrimChars', 'injectUserProfile', 'injectUserReqs', 'autoUpdateCheck', 'updatePolicy']
+        const baseKeys = CONFIG_KEYS
         for (const k of baseKeys) { if (patch[k] !== undefined && patch[k] !== c[k]) { c[k] = patch[k]; changed = true } }
         if (patch.root !== undefined && patch.root !== c.root) { c.rootUserSet = true }
         if (patch.recordModel && typeof patch.recordModel === 'object') {
@@ -1554,6 +1555,14 @@ export function apply(ctx) {
         o.updatedAt = nowIso()
         await writeJson(path, o, true)
         return { ok: true, text: '已保存周期总结：' + rel }
+      }
+      // 消息 id → 轮次（聊天区动作条「轮次 N」按钮）：转 motionMemoryApi 的会话日志解析
+      case 'mm-msg-turns': {
+        const api = ctx.get('motionMemoryApi')
+        if (!api || typeof api.messageTurns !== 'function') return { ok: false, text: 'motionMemoryApi 服务不可用', map: {}, maxTurn: 0 }
+        const r = await api.messageTurns({ sid: String((payload && payload.sid) || '') })
+        const d = (r && r.data) || {}
+        return { ok: true, map: d.map || {}, maxTurn: d.maxTurn || 0 }
       }
       case 'mm-turn-raw': {
         // 轮次原文读取：直调 motionMemoryApi.readTurnRaw（会话日志 zstd 帧，弹窗展示原始对话）

@@ -12,7 +12,7 @@
  * 本机 DSH 版本从磁盘探测（装好的 dsh 包 / 源码树），可用环境变量 DSH_VERSION 覆盖。
  */
 
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, openSync, readSync, closeSync } from 'node:fs'
 
 // ── 版本号工具 ──────────────────────────────────────────────────────────
 export function normVer(v) {
@@ -50,6 +50,47 @@ export function readJsonIfExists(file) {
 
 // ── 适配表读取（本地）────────────────────────────────────────────────────
 // 插件目录下的 compat.json：随插件发布，是"本机这一版自带的适配表"。
+// ── 桌面版探测：DSH 核心被打进 Electron 的 app.asar ─────────────────────
+// 桌面版磁盘上没有 node_modules/@deepseek-ai/dsh，也没有源码树，旧探测在桌面版上
+// 永远返回空（表现为「未探测到 DSH 版本」+ 更新门恒不开）。这里直接按 asar 格式
+// 读出包头的 package.json：header 是 pickle + JSON，文件内容区在 16 + jsonLen 之后。
+function readAsarPackage(asarPath) {
+  let fd = null
+  try {
+    if (!existsSync(asarPath)) return null
+    fd = openSync(asarPath, 'r')
+    const head = Buffer.alloc(16)
+    readSync(fd, head, 0, 16, 0)
+    const jsonLen = head.readUInt32LE(12)
+    if (!jsonLen || jsonLen > 64 * 1024 * 1024) return null
+    const buf = Buffer.alloc(jsonLen)
+    readSync(fd, buf, 0, jsonLen, 16)
+    const header = JSON.parse(buf.toString('utf8'))
+    const node = header && header.files && header.files['package.json']
+    if (!node) return null
+    const size = Number(node.size || 0)
+    if (!size || size > 4 * 1024 * 1024) return null
+    const pb = Buffer.alloc(size)
+    readSync(fd, pb, 0, size, 16 + jsonLen + Number(node.offset || 0))
+    return JSON.parse(pb.toString('utf8'))
+  } catch (e) { return null }
+  finally { if (fd !== null) { try { closeSync(fd) } catch (e) {} } }
+}
+export function detectFromAsar(exePath) {
+  const exe = String(exePath || process.execPath || '').replace(/\\/g, '/')
+  if (!exe) return null
+  const dir = exe.slice(0, Math.max(0, exe.lastIndexOf('/')))
+  const direct = dir + '/resources/app/package.json'
+  const pkgDirect = readJsonIfExists(direct)
+  if (pkgDirect && pkgDirect.version) return { version: normVer(pkgDirect.version), path: direct, source: 'desktop app resources' }
+  const asar = dir + '/resources/app.asar'
+  const pkg = readAsarPackage(asar)
+  if (!pkg || !pkg.version) return null
+  const name = String(pkg.name || '')
+  if (name !== '@deepseek-ai/dsh-desktop' && name !== '@deepseek-ai/dsh' && name !== '@deepseek-ai/dsh-root') return null
+  return { version: normVer(pkg.version), path: asar + ':package.json', source: 'desktop app.asar (' + name + ')' }
+}
+
 export function loadCompatTable(dir) {
   const t = readJsonIfExists(String(dir || '').replace(/\\/g, '/').replace(/\/+$/, '') + '/compat.json')
   if (!t || !Array.isArray(t.entries)) return null
@@ -267,6 +308,9 @@ export function detectDshVersion(opts) {
       if (hit) return hit
     }
   }
+  // ③ 桌面版专用：DSH 核心在 app.asar 里，磁盘探测（node_modules / 源码树）全部落空
+  const desk = detectFromAsar()
+  if (desk) return desk
   // ② home 兜底（旧安装形态：profile 级优先于 profiles 级）
   if (home) {
     const p1 = accept(home + '/profiles/' + profile + '/node_modules/@deepseek-ai/dsh/package.json', 'profile node_modules', false)

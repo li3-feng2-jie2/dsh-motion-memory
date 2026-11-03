@@ -1007,8 +1007,128 @@ var mmItemMeta = { width: 110, flexShrink: 0, color: 'var(--dsw-alias-label-seco
 var mmArea = { flex: 1, minWidth: 200, background: 'var(--dsw-alias-bg-layer-1)', border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 4, padding: 6, fontSize: 12, color: 'var(--dsw-alias-label-primary)', fontFamily: 'inherit', minHeight: 40 }
 var mmBtn = { padding: '3px 10px', borderRadius: 4, border: '1px solid var(--dsw-alias-border-l1)', background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)', cursor: 'pointer', fontSize: 12 }
 var mmEmpty = { color: 'var(--dsw-alias-label-secondary)', padding: 12, fontSize: 12 }
-
-function MemoryView(props) {
+  // 剪贴板封装：优先 navigator.clipboard（DSH 是 Electron，多数情况可用），降级 textarea + execCommand（非安全上下文/被拒时）。
+  function mmWriteClip(text) {
+    try {
+      if (typeof navigator !== 'undefined' && navigator && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(text)
+        return true
+      }
+    } catch (e) {}
+    try {
+      var ta = document.createElement('textarea')
+      ta.value = text
+      ta.setAttribute('readonly', '')
+      ta.style.position = 'fixed'
+      ta.style.top = '-1000px'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      var ok = document.execCommand('copy')
+      document.body.removeChild(ta)
+      return !!ok
+    } catch (e2) { return false }
+  }
+  // ── 聊天区动作条：「轮次 N」复制按钮（v0.5.2）─────────────────────────────
+  // 注册进 conversation.chat.assistant-actions（list 槽，DSH 0.2.x 契约）：
+  //   owner props 只有 messageId；sessionId 走会话作用域标准 props；
+  //   轮次号从 chat 快照反查同一 messageId 的 turn-tail 节点（node.location.turn）。
+  // 点击复制 `会话id@轮次`，可直接喂 memory_query(openTurn=…)。
+  // 消息 id → 轮次 映射缓存：sid -> { at, map, maxTurn, loading, subs }
+  // 数据来自 host（读会话日志 assistant/message 的 data.turn + data.message.id），
+  // 比在客户端猜 chat 快照结构稳，也不用每个动作条各扫一遍。
+  var mmMsgTurnCache = {}
+  function mmMsgTurnsOf(sid) {
+    var e = mmMsgTurnCache[sid]
+    if (!e) { e = mmMsgTurnCache[sid] = { at: 0, map: {}, maxTurn: 0, loading: false, subs: [] } }
+    return e
+  }
+  // 订阅：数据到（或失败）后回调；2 秒内命中缓存则立刻回调
+  // messageId 传了但映射里没命中时（刚落盘的轮次可能还没写进日志），延迟 700ms 再取一次
+  function mmWatchMsgTurns(sid, messageId, cb) {
+    var e = mmMsgTurnsOf(sid)
+    e.subs.push(cb)
+    function settle() {
+      var subs = e.subs.slice()
+      e.subs.length = 0
+      for (var i = 0; i < subs.length; i++) { try { subs[i]() } catch (err) {} }
+    }
+    function load(isRetry) {
+      if (e.loading) return
+      e.loading = true
+      try {
+        callHost('mm-msg-turns', { sid: sid }).then(function (r) {
+          e.map = (r && r.map) || {}
+          e.maxTurn = Number((r && r.maxTurn) || 0) || 0
+          e.at = Date.now()
+        }).catch(function () { e.at = Date.now() }).then(function () {
+          e.loading = false
+          if (!isRetry && messageId && !e.map[messageId]) {
+            window.setTimeout(function () { load(true) }, 700)
+            return
+          }
+          settle()
+        })
+      } catch (err) { e.loading = false; e.at = Date.now(); settle() }
+    }
+    if (e.at && Date.now() - e.at < 2000) settle()
+    else load(false)
+    return function () { e.subs = e.subs.filter(function (f) { return f !== cb }) }
+  }
+  var mmTurnMissLogged = {}
+  function TurnRefAction(props) {
+    var labelS = React.useState('')
+    var label = labelS[0]
+    var setLabel = labelS[1]
+    var tickS = React.useState(0)
+    var setTick = tickS[1]
+    var messageId = (props && props.messageId) || ''
+    var sessionId = (props && (props.sessionId || props.session)) || ''
+    // 数据到货后重渲染一次（tick 变化 → 重算 turn）
+    React.useEffect(function () {
+      if (!sessionId || !messageId) return undefined
+      var off = mmWatchMsgTurns(sessionId, messageId, function () { setTick(function (x) { return x + 1 }) })
+      return off || undefined
+    }, [sessionId, messageId])
+    var entry = sessionId ? mmMsgTurnsOf(sessionId) : null
+    var turn = (entry && entry.map[messageId]) || Number((props && props.turn) || 0) || 0
+    if (!turn) {
+      // 日志里确实没这条消息（或还没落盘）：不在界面上占位，但 console 留一条线索
+      if (entry && entry.at && messageId && !mmTurnMissLogged[messageId]) {
+        mmTurnMissLogged[messageId] = 1
+        try {
+          console.warn('[mm-turn-ref] 映射未命中', {
+            messageId: messageId,
+            sid: sessionId,
+            mapSize: Object.keys(entry.map || {}).length,
+            sampleKeys: Object.keys(entry.map || {}).slice(0, 3),
+          })
+        } catch (err) {}
+      }
+      return null
+    }
+    if (!sessionId) return null
+    var refTxt = String(sessionId) + '@' + turn
+    return React.createElement('button', {
+      type: 'button',
+      'data-mm-turn-ref': refTxt,
+      title: '复制轮次引用：' + refTxt,
+      'aria-label': '复制轮次引用 ' + refTxt,
+      onClick: function (e) {
+        e.stopPropagation()
+        var ok = mmWriteClip(refTxt)
+        setLabel(ok ? '已复制' : '复制失败')
+        window.setTimeout(function () { setLabel('') }, 1200)
+      },
+      style: {
+        padding: '0 6px', margin: '0 2px', height: 22, borderRadius: 4, cursor: 'pointer',
+        border: '1px solid var(--dsw-alias-border-l1)', background: 'transparent',
+        color: label === '已复制' ? 'var(--dsw-alias-state-success-primary)' : (label === '复制失败' ? 'var(--dsw-alias-state-error-primary)' : 'var(--dsw-alias-label-secondary)'),
+        fontSize: 11, lineHeight: '20px', fontFamily: 'inherit', whiteSpace: 'nowrap',
+      },
+    }, label || ('轮次 ' + turn))
+  }
+  function MemoryView(props) {
   // 当前窗口会话 id：由 conversation.view slot 标准 props 注入（框架按 session 作用域提供）
   var sessionId = props && props.sessionId
   var tab = React.useState(mmLastTab)
@@ -1736,6 +1856,42 @@ function MemoryView(props) {
       }
     }).catch(function (e) { setBusy(false); setMsg(String((e && e.message) || e)) })
   }
+  // ── 会话轮次复制（v0.5.2）────────────────────────────────────────────
+  // 轮次引用格式 `会话id@轮次`：写入剪贴板后可直接喂 memory_query(openTurn=…)，
+  // 也可贴进记忆正文当引用链接（[文字](会话id@轮次) → 页面点击溯源）。
+  function copyTurnRef(sid, turn) {
+    var refTxt = String(sid || '') + '@' + String(turn || '')
+    try {
+      navigator.clipboard.writeText(refTxt)
+      setMsg('已复制轮次引用：' + refTxt)
+    } catch (err) { setMsg(refTxt) }
+  }
+  // 会话真实轮次：优先列表项 lastTurn（会话日志 turn/start 计数），
+  // 回退到已总结轮次里的最大轮次（日志读不到时仍能给出可点的轮次号）
+  function sessionTurnOf(sid) {
+    var s = null
+    for (var i = 0; i < (sessionsV || []).length; i++) { if (sessionsV[i].sid === sid) { s = sessionsV[i]; break } }
+    if (s && Number(s.lastTurn) > 0) return Number(s.lastTurn)
+    var pre = String(sid || '') + '@'
+    var maxT = 0
+    for (var j = 0; j < (turnsV || []).length; j++) {
+      var r = String((turnsV[j] || {}).ref || '')
+      if (r.indexOf(pre) !== 0) continue
+      maxT = Math.max(maxT, Number((r.match(/@(\d+)/) || [])[1]) || 0)
+    }
+    return maxT
+  }
+  // 「轮次 N」文本按钮：点一下复制 会话id@轮次（信息行末尾统一用它，不掊占整行点击）
+  function turnCopyBtn(sid, turn, key) {
+    var n = Number(turn) || 0
+    if (!sid || n <= 0) return null
+    return React.createElement('button', {
+      key: key || '__turnref',
+      style: Object.assign({}, mmBtn, { marginLeft: 6 }),
+      title: '复制轮次引用：' + sid + '@' + n + '（可直接用于 memory_query openTurn）',
+      onClick: function (e) { e.stopPropagation(); copyTurnRef(sid, n) },
+    }, '轮次 ' + n)
+  }
   function renderTurns() {
     if (!turnsV) return React.createElement('div', { style: mmEmpty }, busyV ? '加载中…' : '（无轮次总结）')
     var items = turnsV.slice().sort(function (a, b) {
@@ -1765,10 +1921,12 @@ function MemoryView(props) {
           })
         })
       } }, '重试所有失败总结（' + failedList.length + '）') : null
-    var scopeLabel = '当前会话：' + (sessionId || '（未注入）') + ' · ' + items.length + ' 条 · 间隔：' + intervalLabel
+    var scopeRealTurn = (turnRange && Number(turnRange.max)) || sessionTurnOf(sessionId || '')
+    var scopeLabel = '当前会话：' + (sessionId || '（未注入）') + ' · ' + items.length + ' 条' + (scopeRealTurn ? ' · 共 ' + scopeRealTurn + ' 轮' : '') + ' · 间隔：' + intervalLabel
     var scopeBar = React.createElement('div', { key: '__scope', style: { display: 'flex', alignItems: 'center', gap: 8, padding: '6px 12px', borderBottom: '1px dashed var(--dsw-alias-border-l1)', fontSize: 12 } },
       React.createElement('span', { style: { color: 'var(--dsw-alias-label-secondary)', wordBreak: 'break-all', flex: 1 } }, scopeLabel),
-      retryBtn,
+        turnCopyBtn(sessionId || '', scopeRealTurn, '__scopeturn'),
+        retryBtn,
     )
     // 缺失/未设置轮次：第一轮(1) 到当前轮(turnRange.max 或已有最大轮) 全覆盖，连续缺失合并为区间
     var existingTurns = items.map(function (it) { return Number((it.ref.match(/@(\d+)/) || [])[1]) || 0 }).filter(function (n) { return n > 0 })
@@ -2307,7 +2465,8 @@ function MemoryView(props) {
       var head = React.createElement('div', { key: '__back', style: { display: 'flex', alignItems: 'center', gap: 8, padding: '6px 12px', borderBottom: '1px dashed var(--dsw-alias-border-l1)' } },
         React.createElement('button', { style: mmBtn, onClick: leaveFocus }, '← 返回会话列表'),
         React.createElement('span', { style: { color: 'var(--dsw-alias-label-secondary)', wordBreak: 'break-all', flex: 1 } },
-          (focusTitle ? focusTitle + ' · ' : '') + '会话 ' + focusSidV + ' · ' + focusItems.length + ' 条轮次'),
+          (focusTitle ? focusTitle + ' · ' : '') + '会话 ' + focusSidV + ' · ' + focusItems.length + ' 条总结' + (sessionTurnOf(focusSidV) ? ' · 共 ' + sessionTurnOf(focusSidV) + ' 轮' : '')),
+        turnCopyBtn(focusSidV, sessionTurnOf(focusSidV), '__focusturn'),
       )
       return [head].concat(focusItems.length ? focusItems.map(function (it) {
         var isEditing = editState && editState.key === itemKey(it)
@@ -2393,7 +2552,8 @@ function MemoryView(props) {
         ),
         React.createElement('div', { style: { flex: 1, minWidth: 160, color: 'var(--dsw-alias-label-secondary)', fontSize: 11 } },
           s.summary ? React.createElement('div', { style: { color: 'var(--dsw-alias-label-primary)', fontSize: 12, marginBottom: 2, wordBreak: 'break-all' } }, s.summary) : null,
-          React.createElement('span', { style: { wordBreak: 'break-all' } }, s.sid + ' · ' + s.turns + ' 条轮次' + (s.lastTurnSteps ? ' · 末轮 ' + s.lastTurnSteps + ' 步' : '') + ' · ' + String((s.firstAt || '')).slice(0, 16).replace('T', ' ') + ' ~ ' + String((s.lastAt || '')).slice(0, 16).replace('T', ' ')),
+          React.createElement('span', { style: { wordBreak: 'break-all' } }, s.sid + ' · 总结 ' + s.turns + ' 条' + (s.lastTurn ? ' · 共 ' + s.lastTurn + ' 轮' : '') + (s.lastTurnSteps ? ' · 末轮 ' + s.lastTurnSteps + ' 步' : '') + ' · ' + String((s.firstAt || '')).slice(0, 16).replace('T', ' ') + ' ~ ' + String((s.lastAt || '')).slice(0, 16).replace('T', ' ')),
+          turnCopyBtn(s.sid, sessionTurnOf(s.sid), '__turnref'),
           React.createElement('button', { style: mmBtn, title: '复制会话 id', onClick: function (e) { e.stopPropagation(); try { navigator.clipboard.writeText(s.sid); setMsg('已复制会话 id：' + s.sid) } catch (err) { setMsg(s.sid) } } }, '复制 id'),
         ),
         React.createElement('button', { style: mmBtn, onClick: function (e) { e.stopPropagation(); enter() } }, '查看轮次'),
@@ -2674,6 +2834,17 @@ function MemoryView(props) {
           return slots.register(
             { name: 'conversation.view', id: 'memory', order: 20, label: '记忆' },
             function (props) { return React.createElement(MemoryView, props) },
+          )
+        })
+        // 聊天区动作条：轮次引用复制按钮（TurnRefAction）——
+        // 与官方 feedback 插件（点赞/踩，order 10）同一槽位，追加在它后面、分支图标之前
+        slots.inject('conversation.chat.assistant-actions', function () {
+          return slots.register(
+            {
+              name: 'conversation.chat.assistant-actions', id: 'mm-turn-ref', order: 20,
+              inject: function (sessionId) { return { session: sessionId } },
+            },
+            function (props) { return React.createElement(TurnRefAction, props) },
           )
         })
       },

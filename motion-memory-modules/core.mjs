@@ -6,10 +6,66 @@
  * 由 motion-memory.js apply() 调用，解构同名局部变量以保持后续代码零改动。
  */
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync, readdirSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync, readdirSync, openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync } from 'node:fs'
+import { resolve as pathResolve } from 'node:path'
 import { pad, nowIso, parts, ymPath, parseIso, uid, isEventRel, stamp } from './time-utils.mjs'
 import { histEntry, sanitizeFile } from './memory-objects.mjs'
 import { reconstructAt } from './text-utils.mjs'
+
+/**
+ * 配置键白名单：全项目唯一来源。
+ *
+ * motion-memory.js 的 config 命令、状态视图、mm-settings 设置页曾经各存一份，
+ * 已经漂移成 20 / 14 / 18 个键（summaryCharsK 只能读不能写、readTrimChars 只能写不能显示）。
+ * 新增配置项只改这里，三处消费者都 import。
+ */
+export const CONFIG_KEYS = [
+  'enabled', 'inject', 'injectLimitBytes', 'root',
+  'recentOverviewN', 'cascadeDepth', 'archiveDays', 'summaryCharsK',
+  'queryHistoryN', 'updateHistoryN', 'historyPageSize',
+  'decayDays', 'activeNotify', 'readTrimChars', 'summaryInjectChars',
+  'activeNoModelSummarize', 'queryOtherAgents',
+  'injectUserProfile', 'injectUserReqs', 'autoUpdateCheck', 'updatePolicy',
+]
+
+/**
+ * 路径归一（所有白名单比较都必须先过它）：斜杠统一 + 解析 . 与 .. + 去尾斜杠。
+ *
+ * 旧实现只把反斜杠换成斜杠就做 startsWith 判断，于是「插件目录/../../evil.js」
+ * 这种串会被判成「在插件目录内」—— 清单更新的越界写就卡在这个缺口上。
+ */
+export function normAbs(v) {
+  const s = String(v || '').replace(/\\/g, '/').trim()
+  if (!s) return ''
+  try { return pathResolve(s).replace(/\\/g, '/').replace(/\/+$/, '') } catch (e) { return s.replace(/\/+$/, '') }
+}
+
+/**
+ * 原子写（原生 fs 通道）：先写同目录临时文件 + fsync，再 rename 覆盖目标。
+ * 直接 writeFileSync 到目标，进程被杀/断电就留下半截 JSON；rename 在同一卷上是原子的，
+ * 于是磁盘上只存在「完整旧内容」或「完整新内容」两种状态，不会出现读不出来的中间态。
+ * 放在模块作用域是为了让 mm-settings 写配置时也走同一实现（否则两个进程写同一份 config，
+ * 对方读到的可能是半截 JSON）。
+ */
+export function writeFileAtomicSync(target, text) {
+  const s = String(target)
+  const idx = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'))
+  if (idx > 0) mkdirSync(s.slice(0, idx), { recursive: true })
+  const tmp = s + '.tmp-' + process.pid + '-' + Date.now().toString(36)
+  const fd = openSync(tmp, 'w')
+  try {
+    writeSync(fd, String(text), 0, 'utf8')
+    try { fsyncSync(fd) } catch (e) {}
+  } finally {
+    try { closeSync(fd) } catch (e) {}
+  }
+  try {
+    renameSync(tmp, s)
+  } catch (e) {
+    try { unlinkSync(tmp) } catch (e2) {}
+    throw e
+  }
+}
 
 export function createCore(ctx) {
   const fs = ctx.fs
@@ -81,7 +137,7 @@ export function createCore(ctx) {
     try {
       const idx = cp.lastIndexOf('/')
       if (idx > 0) mkdirSync(cp.slice(0, idx), { recursive: true })
-      writeFileSync(cp, JSON.stringify(obj, null, 1), 'utf8')
+      writeFileAtomicSync(cp, JSON.stringify(obj, null, 1))
       try { state.configMtime = statSync(cp).mtimeMs } catch (e) {}  // 方案B：写回后同步 mtime
       return true
     } catch (e) { console.error('motion-memory: 写配置失败 ' + cp + ': ' + (e && e.message)); return false }
@@ -212,14 +268,84 @@ export function createCore(ctx) {
     await prev
     return release
   }
-  async function readJson(path) {
+  // ── 跨进程写锁 ──────────────────────────────────────────────────────
+  // 上面那个 Map 只防本进程 async 交错；记忆根是全局共享的（桌面版与 web profile 可能同时开着，
+  // 也可能两个会话同时写同一份活跃文件），两个进程各自「读 version → 比 → 写」，后写者会盖掉先写者。
+  // 这里用 O_EXCL 独占创建 <文件>.mmlock，把「读改写」这一段真正串行化；拿不到就退让重试，
+  // 超过 20s 的陈旧锁（进程被杀留下的）直接打破。锁粒度是单文件，不会挡住其它记忆文件的写。
+  const LOCK_STALE_MS = 20000
+  const LOCK_WAIT_MS = 4000
+  async function lockKeyOf(path) {
     try {
-      const target = await fs.resolve(path)
+      const t = await fs.resolve(path)
+      const s = (t && typeof t === 'object') ? (t.displayPath || t.targetKey || '') : String(t || '')
+      if (s) return s
+    } catch (e) {}
+    return String(path)
+  }
+  async function acquireFileLock(target) {
+    const lock = String(target) + '.mmlock'
+    const idx = Math.max(lock.lastIndexOf('/'), lock.lastIndexOf('\\'))
+    if (idx > 0) { try { mkdirSync(lock.slice(0, idx), { recursive: true }) } catch (e) {} }
+    const start = Date.now()
+    for (;;) {
+      let fd = null
+      try {
+        fd = openSync(lock, 'wx')
+      } catch (e) {
+        if (!e || e.code !== 'EEXIST') return () => {}  // 不是「被占用」→ 退化成不加锁（与旧版等价）
+        let stale = false
+        try { stale = (Date.now() - statSync(lock).mtimeMs) > LOCK_STALE_MS } catch (e2) { stale = true }
+        if (stale) { try { unlinkSync(lock) } catch (e3) {} ; continue }
+        if (Date.now() - start > LOCK_WAIT_MS) {
+          console.error('[motion-memory] 写锁等待超时，放弃加锁: ' + lock)
+          return () => {}
+        }
+        await new Promise((r) => setTimeout(r, 20 + Math.floor(Math.random() * 30)))
+        continue
+      }
+      try { writeSync(fd, String(process.pid) + ' ' + new Date().toISOString(), 0, 'utf8') } catch (e) {}
+      try { closeSync(fd) } catch (e) {}
+      return () => { try { unlinkSync(lock) } catch (e) {} }
+    }
+  }
+  async function readJson(path) {
+    let target
+    try {
+      target = await fs.resolve(path)
       const info = await fs.stat(target)
       if (!info || info.type !== 'file') return undefined
-      const text = await fs.readText(target)
-      return JSON.parse(text)
     } catch (e) { return undefined }
+    let text
+    try {
+      text = await fs.readText(target)
+    } catch (e) { return undefined }
+    try {
+      return JSON.parse(String(text).replace(/^\uFEFF/, ''))
+    } catch (e) {
+      // 可能是别处正在非原子写（读到半截）→ 稍等再读一次，仍不可解析才判为损坏并隔离
+      try {
+        await new Promise((r) => setTimeout(r, 60))
+        const again = await fs.readText(target)
+        return JSON.parse(String(again).replace(/^\uFEFF/, ''))
+      } catch (e2) {
+        quarantineCorrupt(target, e2)
+        return undefined
+      }
+    }
+  }
+  // 损坏文件隔离：改名成 <文件>.corrupt-<时间戳>，既留证又不挡后续写（后续写会新建干净文件）。
+  // 旧实现把 JSON.parse 失败与 ENOENT 一起吞成 undefined，下次写就用空白对象把那份
+  // 「其实还在盘上、只是半截」的文件覆盖掉 —— 对记忆类插件等于静默丢数据。
+  function quarantineCorrupt(target, err) {
+    try {
+      const s = String(target)
+      const bad = s + '.corrupt-' + new Date().toISOString().replace(/[:.]/g, '-')
+      renameSync(s, bad)
+      console.error('[motion-memory] JSON 损坏已隔离: ' + s + ' → ' + bad + '（' + ((err && err.message) || err) + '）')
+    } catch (e) {
+      console.error('[motion-memory] JSON 损坏且隔离失败: ' + String(target) + '（' + ((err && err.message) || err) + '）: ' + ((e && e.message) || e))
+    }
   }
   // 维护 version：旧文件 version+1，新文件 version=1
   function bumpVersion(existing, obj) {
@@ -227,33 +353,38 @@ export function createCore(ctx) {
     if (obj && typeof obj === 'object') obj.version = prev + 1
     return obj
   }
-  // 记忆根白名单写通道：DSH 沙箱无可写根扩展配置（workspace-write 的可写根
-  // 硬编码为 工作区 + 平台临时区），而记忆根固定在工作区外（~/.dsh/运动记忆，
-  // 不随工作区/会话漂移）。目标落在记忆根下时，与插件配置文件同待遇走原生
-  // node:fs —— 仅放行本插件的固定目录；会话沙箱边界（模型工具写盘）完全不变。
-  // 其余路径维持 ctx.fs + 会话 sandboxPolicy。
+  // 记忆根白名单写通道：DSH 沙箱的可写根硬编码为「工作区 + 平台临时区」，而记忆根由配置决定
+  // （默认 = 首次使用时那个工作区的 .cache/运动记忆，用户可改到任意位置，常在会话工作区之外），
+  // 目标落在记忆根下时与插件配置文件同待遇走原生 node:fs —— 只放行 state.root 这一棵子树，
+  // 会话沙箱边界（模型工具写盘）完全不变。其余路径维持 ctx.fs + 会话 sandboxPolicy。
+  // ⚠ 前提：state.root 只应由用户在设置页/配置文件设定（不采信模型输入），否则这条通道等于任意写口。
   function isUnderMemoryRoot(p) {
-    const r = normWs(state.root || '')
-    const t = normWs(String(p || ''))
+    const r = normAbs(state.root || '')
+    const t = normAbs(String(p || ''))
     return !!(r && (t === r || t.startsWith(r + '/')))
   }
   // 插件代码目录白名单：更新覆盖（清单驱动增量下载）需要写插件自身文件，
   // 与配置文件同待遇走原生 node:fs（仅放行插件目录本身，不含其它任意路径）。
   function isUnderPluginDir(p) {
-    const base = normWs(pluginDir())
-    const t = normWs(String(p || ''))
+    const base = normAbs(pluginDir())
+    const t = normAbs(String(p || ''))
     return !!(base && (t === base || t.startsWith(base + '/')))
   }
   // 原生写（更新覆盖/备份/清理专用）：仅放行插件目录与临时目录，其它路径一律拒绝
+  // 原生写白名单：插件目录本身，或任意层级下段名恰为 motion-memory-tmp / motion-memory-bak 的路径。
+  // 旧实现用 indexOf 裸子串判定，'C:\\x\\motion-memory-bak-evil\\y' 也能过；且比较前不解析 ..，
+  // 「插件目录/../..」会被当成「在插件目录内」。两处都改成 normAbs + 按路径段匹配。
   function nativeWriteAllowed(p) {
-    return isUnderPluginDir(p) || (String(p || '').indexOf('motion-memory-tmp') >= 0 || String(p || '').indexOf('motion-memory-bak') >= 0)
+    const t = normAbs(String(p || ''))
+    if (!t) return false
+    if (isUnderPluginDir(t)) return true
+    return /(^|\/)(motion-memory-tmp|motion-memory-bak)(\/|$)/.test(t)
   }
+  // 原子写在模块作用域（见文件头 writeFileAtomicSync），mm-settings 也复用同一实现
   async function writeTextChannel(target, text, policy) {
     const disp = (target && typeof target === 'object' ? (target.displayPath || target.targetKey || '') : String(target || ''))
     if (isUnderMemoryRoot(disp)) {
-      const idx = Math.max(disp.lastIndexOf('/'), disp.lastIndexOf('\\'))
-      if (idx > 0) mkdirSync(disp.slice(0, idx), { recursive: true })
-      writeFileSync(disp, text, 'utf8')
+      writeFileAtomicSync(disp, text)
       return
     }
     await fs.writeText(target, text, undefined, undefined, policy)
@@ -268,27 +399,33 @@ export function createCore(ctx) {
     } catch (e) {}
   }
   async function writeJson(path, obj, allowReadonly) {
-    const release = await acquireWriteLock(path)
+    const releaseLocal = await acquireWriteLock(path)
+    let releaseFile = null
     try {
+      releaseFile = await acquireFileLock(await lockKeyOf(path))
       const existing = await readJson(path)
       // 只读溯源文件（阶段8）：事件/周期 readonly=true，除显式允许（周期总结标记 summarizedAt）外拒绝写
       if (existing && existing.readonly === true && !allowReadonly) {
         throw new Error('只读溯源文件，不允许修改：' + path)
       }
       const next = bumpVersion(existing, obj)
-      await readJson(path) // 观察策略：覆盖前必须读过
       const target = await fs.resolve(path)
       const policy = sessionPolicy()
       await writeTextChannel(target, JSON.stringify(next, null, 1), policy)
       notifyDataChanged(path)
       return path
-    } finally { release() }
+    } finally {
+      if (releaseFile) releaseFile()
+      releaseLocal()
+    }
   }
   // CAS 写：expectedVersion 与磁盘当前 version 不一致 → 冲突返回（不覆盖）
   // 返回 { ok:true, path } 或 { ok:false, conflict:true, latest, latestVersion, path }
   async function writeJsonCAS(path, obj, expectedVersion, allowReadonly) {
-    const release = await acquireWriteLock(path)
+    const releaseLocal = await acquireWriteLock(path)
+    let releaseFile = null
     try {
+      releaseFile = await acquireFileLock(await lockKeyOf(path))
       const existing = await readJson(path)
       if (existing && existing.readonly === true && !allowReadonly) {
         return { ok: false, conflict: false, readonly: true, path }
@@ -298,13 +435,15 @@ export function createCore(ctx) {
         return { ok: false, conflict: true, latest: existing || null, latestVersion: curVersion, path }
       }
       const next = bumpVersion(existing, obj)
-      await readJson(path) // 观察策略：覆盖前必须读过
       const target = await fs.resolve(path)
       const policy = sessionPolicy()
       await writeTextChannel(target, JSON.stringify(next, null, 1), policy)
       notifyDataChanged(path)
       return { ok: true, path, version: next.version }
-    } finally { release() }
+    } finally {
+      if (releaseFile) releaseFile()
+      releaseLocal()
+    }
   }
   async function listFiles(dirPath, recursive) {
     const out = []
@@ -315,11 +454,17 @@ export function createCore(ctx) {
       const entries = await fs.listDir(target)
       for (const e of entries) {
         const child = p(dirPath, e.name)
+        if (isArtifactName(e.name)) continue
         if (e.type === 'directory') { if (recursive) out.push(...(await listFiles(child, true))) }
         else if (e.type === 'file') out.push({ path: child, name: e.name })
       }
     } catch (e) { /* 目录不存在视为空 */ }
     return out
+  }
+  // 插件自己的中间产物不算记忆文件：写锁（.mmlock）、原子写临时文件（.tmp-）、损坏隔离副本（.corrupt-）
+  function isArtifactName(name) {
+    const n = String(name || '')
+    return n.endsWith('.mmlock') || n.indexOf('.tmp-') >= 0 || n.indexOf('.corrupt-') >= 0
   }
   async function tombstone(path, movedTo) { await writeJson(path, { tombstone: true, movedTo, at: nowIso() }) }
   function isTombstone(o) { return !!(o && o.tombstone) }

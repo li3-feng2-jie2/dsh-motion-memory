@@ -127,11 +127,15 @@ export function createQuery(core, deps) {
       await logQuery(meta.session, '智能体记忆概览', null)
       return { ok: true, text: lines.join('\n'), data: { agents: keys } }
     }
-    // ① 轮次原文阅读（openTurn）
+    // ① 轮次定位阅读（openTurn）：支持单轮/多轮/多会话与轻量视图（:user / :last / :tailN）
     if (args.openTurn) {
-      const text = await readTurnRef(String(args.openTurn), 32768)
-      await logQuery(meta.session, args.openTurn, null)
-      return { ok: true, text: '【对话轮次 ' + args.openTurn + '】\n' + text, data: { ref: args.openTurn } }
+      const ref = String(args.openTurn)
+      const text = await readTurnRef(ref, 32768)
+      await logQuery(meta.session, ref, null)
+      // 轻量视图与多值查询自带【会话｜轮次｜视图】表头，不再包旧的一层
+      const digest = /:\s*(user|users|用户|last|末步|末|full|all|全)\s*$/i.test(ref)
+        || /[;,\n]/.test(ref) || /@\d+\s*[-~～]\s*\d+/.test(ref)
+      return { ok: true, text: digest ? text : '【对话轮次 ' + ref + '】\n' + text, data: { ref, digest } }
     }
     // ② 打开指定标题阅读（关联展开 + 历史记录）
     if (args.open) {

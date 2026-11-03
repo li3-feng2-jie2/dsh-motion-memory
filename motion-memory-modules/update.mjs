@@ -9,6 +9,27 @@
 import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync, readdirSync, rmSync, rmdirSync, unlinkSync } from 'node:fs'
 // 版本配对域（纯函数 + 本机 DSH 版本探测）：检查更新的提示按"插件版本 ↔ DSH 版本"口径给出
 import { loadCompatTable, pluginVersionOf, detectDshVersion, evaluatePairing, pairingLine, cmpVer, normPolicy, policyLabel, pairingLevel, levelLabel, updateTarget } from './compat.mjs'
+import { normAbs } from './core.mjs'
+
+/**
+ * 清单里的相对路径校验（导出以便自测）：拒给绝对路径 / 盘符 / 任何 .. 与空段，
+ * 并再验一次归一化后仍落在 base 内。
+ * 旧实现直接把清单 key 拼进 p(base, key) 就下载、激活时再写出去 —— 一个 "../.."
+ * 就能写到插件目录外，而激活发生在重启自检里，等于「远端清单可控 = 本机任意文件写入」。
+ */
+export function safeRel(base, rel) {
+  const r = String(rel == null ? '' : rel).replace(/\\/g, '/').trim()
+  if (!r) return ''
+  if (r.startsWith('/') || /^[A-Za-z]:/.test(r)) return ''
+  const segs = r.split('/')
+  if (segs.some((s) => s === '' || s === '.')) return ''
+  if (segs.some((s) => s === '..')) return ''
+  const nb = normAbs(base)
+  const na = normAbs(String(base || '').replace(/[\\/]+$/, '') + '/' + r)
+  if (!nb || !na) return ''
+  if (!(na === nb || na.startsWith(nb + '/'))) return ''
+  return r
+}
 
 export function createUpdate(core, deps) {
   const { execFileCb, createHash } = deps || {}
@@ -18,6 +39,19 @@ export function createUpdate(core, deps) {
   } = core
 
   const UPDATE_PROJECT_URL = 'https://github.com/li3-feng2-jie2/dsh-motion-memory'
+
+  // 只对「确实是本插件仓库」的工作副本做 fetch/merge。插件常被 clone 进用户自己的仓库目录，
+  // 旧实现只看「上溯能找到 .git」就动手，于是每次启动都会 fast-forward 那个仓库。
+  const ALLOWED_REMOTES = [
+    /[/\\]li3-feng2-jie2[/\\]dsh-motion-memory(-bundle)?(\.git)?$/i,
+  ]
+  async function gitOriginAllowed(dir) {
+    const r = await execGit(['remote', 'get-url', 'origin'], { cwd: dir })
+    if (!r.ok || !r.out) return false
+    const u = String(r.out).trim().replace(/\.git$/i, '')
+    return ALLOWED_REMOTES.some((re) => re.test(u))
+  }
+  // 清单路径校验见模块级 safeRel（导出供自测）
 
   function execGit(args, opts) {
     return new Promise((resolve) => {
@@ -280,27 +314,40 @@ export function createUpdate(core, deps) {
   function readPending() {
     try {
       const m = readJsonFileNative(pendingMetaPath())
-      return (m && m.version && Array.isArray(m.files)) ? m : null
+      if (m.mode === 'git') return m
+      return (m.version && Array.isArray(m.files)) ? m : null
     } catch (e) { return null }
   }
   function insideNodeModules(dir) { return /[\\/]node_modules[\\/]/i.test(String(dir || '')) }
   function pendingLine() {
     const m = readPending()
     if (!m) return ''
-    return '\n已下载 v' + m.version + '（' + m.files.length + ' 个文件，下载于 ' + (m.at || '') + '）：重启 DSH 后由插件自检激活。'
+    if (m.mode === 'git') return '\n已拉取远端引用（' + (m.at || '') + '）：重启 DSH 后由插件自检执行 ff-only 合并。'
+    return '\n已下载 v' + m.version + '（' + (Array.isArray(m.files) ? m.files.length : 0) + ' 个文件，下载于 ' + (m.at || '') + '）：重启 DSH 后由插件自检激活。'
   }
   // 执行更新 = 【只下载】：不改动正在运行的插件文件；替换发生在重启后的启动自检。
   async function applyUpdate() {
     const existing = readPending()
-    if (existing) return { ok: true, downloaded: true, pending: existing.version, text: '已下载 v' + existing.version + '，请重启 DSH 后由插件自检激活。' }
+    if (existing) return existing.mode === 'git'
+      ? { ok: true, downloaded: true, pending: existing.version, text: '已拉取远端引用，请重启 DSH 后由插件自检执行 ff-only 合并。' }
+      : { ok: true, downloaded: true, pending: existing.version, text: '已下载 v' + existing.version + '，请重启 DSH 后由插件自检激活。' }
     const gate = await updateEligibility()
           if (gate && gate.noop) return { ok: true, text: gate.text, pairing: gate.pairing || null }
     if (!gate || !gate.ok) return gate || { ok: false, text: '更新已阻止：更新范围检查失败' }
     const dir = pluginGitDir()
     if (dir) {
+      // origin 不是本项目就不得自动 merge：插件可能就在用户自己的仓库里
+      if (!(await gitOriginAllowed(dir))) return { ok: false, text: '下载已阻止：插件所在 git 仓库的 origin 不是本项目，不自作主张合并' }
       const fet = await execGit(['fetch', 'origin'], { cwd: dir, timeout: 30000 })
       if (!fet.ok) return { ok: false, text: '下载失败：' + fet.error + '（请确认 git 与网络可用）' }
       const behind = await execGit(['rev-list', '--count', 'HEAD..@{u}'], { cwd: dir })
+      // 写下 git 模式的待激活标记：没有它 activatePendingUpdate 不会动手（旧实现每次启动都合并）
+      try {
+        const rv = await remoteVersionOf(dir)
+        const relDir = pendingRoot()
+        if (relDir) mkdirSync(relDir, { recursive: true })
+        writeFileSync(pendingMetaPath(), JSON.stringify({ mode: 'git', version: rv || String(behind.ok ? behind.out : ''), at: nowIso(), files: [] }, null, 2) + '\n', 'utf8')
+      } catch (e) {}
       return { ok: true, downloaded: true, text: '已下载远端引用（落后 ' + (behind.ok ? behind.out : '?') + ' 个提交），未改动工作区文件。请重启 DSH，重启后自检执行 ff-only 合并激活。' }
     }
     return downloadUpdateFromManifest()
@@ -325,9 +372,11 @@ export function createUpdate(core, deps) {
       rmSyncSafe(root)
       mkdirSync(filesDir, { recursive: true })
       const entries = []
-      for (const rel of Object.keys(manifest.files)) {
-        const expected = manifest.files[rel]
-        const normRel = String(rel).replace(/\\/g, '/')
+      for (const rawRel of Object.keys(manifest.files)) {
+        const expected = manifest.files[rawRel]
+        // 清单里的相对路径不可信：绝对路径 / 盘符 / .. 一律拒络（写盘白名单只看前缀，不解析 ..）
+        const normRel = safeRel(base, rawRel)
+        if (!normRel) { rmSyncSafe(root); return { ok: false, text: '清单里出现非法路径（' + String(rawRel).slice(0, 80) + '），已中止下载，未改动插件' } }
         const localAbs = p(base, normRel)
         const localBytes = existsSync(localAbs) ? readFileSync(localAbs) : null
         if (localBytes && hashMatches(localBytes, expected)) continue
@@ -341,7 +390,7 @@ export function createUpdate(core, deps) {
         writeFileSync(stagingAbs, buf)
         entries.push({ rel: normRel, hash: normHash(expected) })
       }
-      writeFileSync(pendingMetaPath(), JSON.stringify({ version: remoteVer, from: localVer, at: nowIso(), files: entries }, null, 2) + '\n', 'utf8')
+      writeFileSync(pendingMetaPath(), JSON.stringify({ mode: 'manifest', version: remoteVer, from: localVer, at: nowIso(), files: entries }, null, 2) + '\n', 'utf8')
       if (!entries.length) return { ok: true, downloaded: true, pending: remoteVer, text: '远端 v' + remoteVer + ' 的文件与本地一致（仅版本号差异），已记录；重启 DSH 后同步版本号。' }
       return { ok: true, downloaded: true, pending: remoteVer, text: '已下载 v' + remoteVer + '（' + entries.length + ' 个文件）到暂存区，未改动当前插件。请重启 DSH，重启后由插件自检激活。' }
     } catch (e) {
@@ -354,15 +403,24 @@ export function createUpdate(core, deps) {
     if (!base) return { ok: false, skipped: true, text: '无法定位插件目录，跳过激活' }
     const dir = pluginGitDir()
     if (dir) {
+      // 两道门，缺一不可：
+      //   ① 必须存在 applyUpdate 写下的 git 待激活标记 —— 旧实现这里没有 pending 门，
+      //      于是每次启动都会 fetch + ff-merge，与「两阶段更新」的承诺不符；
+      //   ② origin 必须指向本插件仓库 —— 插件常被 clone 进用户自己的仓库目录，
+      //      不校验就会在启动时对那个仓库 fast-forward。
+      const pend = readPending()
+      if (!pend || pend.mode !== 'git') return { ok: false, skipped: true, text: '没有待激活的 git 更新，跳过（只在下过更新后合并一次）' }
+      if (!(await gitOriginAllowed(dir))) return { ok: false, skipped: true, text: '插件所在 git 仓库的 origin 不是本项目，跳过自动合并（避免误改其它仓库）' }
       try {
         const fet = await execGit(['fetch', 'origin'], { cwd: dir, timeout: 30000 })
         if (!fet.ok) return { ok: false, skipped: true, text: 'git 激活失败：' + fet.error }
         const behind = await execGit(['rev-list', '--count', 'HEAD..@{u}'], { cwd: dir })
         const n = behind.ok ? (Number(behind.out) || 0) : 0
-        if (!n) return { ok: false, skipped: true, text: 'git 工作副本已是最新，无需激活' }
+        if (!n) { rmSyncSafe(pendingMetaPath()); return { ok: false, skipped: true, text: 'git 工作副本已是最新，无需激活' } }
         const merge = await execGit(['merge', '--ff-only', '@{u}'], { cwd: dir, timeout: 60000 })
         if (!merge.ok) return { ok: false, text: 'git 激活失败（ff-only 合并被拒）：' + merge.error }
         const v = await remoteVersionOf(dir)
+        rmSyncSafe(pendingMetaPath())
         state.lastActivation = { version: v, at: nowIso(), files: n, mode: 'git' }
         return { ok: true, version: v, files: n, text: '已激活 git 工作副本（合并 ' + n + ' 个提交）。本次仍由旧代码运行，请再重启一次 DSH 让它生效。' }
       } catch (e) { return { ok: false, text: 'git 激活异常：' + ((e && e.message) || e) } }
@@ -376,7 +434,7 @@ export function createUpdate(core, deps) {
     if (files.length) {
       const missing = [], bad = []
       for (const f of files) {
-        const rel = String((f && f.rel) || '').replace(/\\/g, '/')
+        const rel = safeRel(base, (f && f.rel) || '')
         const src = rel ? p(filesDir, rel) : ''
         if (!src || !existsSync(src)) { missing.push(rel || '(空)'); continue }
         if (!hashMatches(readFileSync(src), f.hash)) bad.push(rel)
@@ -385,7 +443,7 @@ export function createUpdate(core, deps) {
       const bak = p(base, '.motion-memory-bak')
       try { mkdirSync(bak, { recursive: true }) } catch (e) {}
       for (const f of files) {
-        const rel = String((f && f.rel) || '').replace(/\\/g, '/')
+        const rel = safeRel(base, (f && f.rel) || '')
         const abs = p(base, rel)
         const src = p(filesDir, rel)
         if (!nativeWriteAllowed(abs)) return { ok: false, text: '激活被拒绝：目标不在插件目录内（' + rel + '）' }

@@ -1,4 +1,4 @@
-# 运动记忆（Motion Memory）v0.5.1
+# 运动记忆（Motion Memory）v0.5.3
 
 > 适配 DeepSeek Harness（DSH）的记忆管理插件：把会话里值得保留的内容自动沉淀为本地记忆文档，通过**对话跟踪 + 周期总结**维护一份"越用越懂你"的长期记忆。全程**本地存储、本地模型、可控可查**。
 
@@ -29,7 +29,7 @@
 
 **完整适配表已独立成文 → [COMPAT.md](COMPAT.md)**（机器可读版本是根目录 `compat.json`）。
 
-一句话：**本版 v0.5.1 的精确配对是 DSH 0.2.0-rc.2**（2026-09-29 实测：`memory` / `memory_query` / `memory_add` 三个工具可用，界面半正常进客户端插件表，设置页「运动记忆」与会话「用户画像」页签可见）。DSH 0.1.x 系列本次**未复核** —— 行名已改为「主行裸包名 + 子包相对路径」，该形态依赖 0.2.0 的客户端收集路径（`pathLike` → `nearestPackage`），在 0.1.x 下请先看 [COMPAT.md](COMPAT.md) 再装。
+一句话：**本版 v0.5.3 的精确配对是桌面版 DSH 0.2.1-rc.5**（2026-11-01 实测：`memory` / `memory_query` / `memory_add` 三个工具可用，设置页「运动记忆」与会话「用户画像」页签可见）。v0.5.3 另补了桌面版版本探测（DSH 核心在 Electron 的 `app.asar` 里，旧版在桌面版上恒报「未探测到 DSH 版本」）。DSH 0.1.x 系列**未复核** —— 行名已改为「主行包名 + 子包相对路径」，该形态依赖 0.2.0 的客户端收集路径（`pathLike` → `nearestPackage`），在 0.1.x 下请先看 [COMPAT.md](COMPAT.md) 再装。
 
 插件会自己报配对情况：设置页 →「运动记忆」→「版本与更新」、`memory cmd=status`（【版本配对】段）、`memory cmd=update`。
 

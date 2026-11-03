@@ -4,10 +4,12 @@
   "private": true,
   "type": "module",
   "main": "index.js",
+  "description": "运动记忆·用户画像页（Host 提供 /mmprofile channel，Client 注册页签）",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
   },
   "dsh": {
     "client": {
