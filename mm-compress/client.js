@@ -482,9 +482,9 @@ window.__ModuleLoader__.load({
 
       return React.createElement('div', { style: { display: 'flex', flexDirection: 'column', height: '100%' } },
         React.createElement('div', { style: { padding: '8px 12px', fontSize: 11, color: 'var(--dsw-alias-label-secondary)', borderBottom: '1px dashed var(--dsw-alias-border-l1)', lineHeight: 1.7 } },
-          '【运动记忆插件 · 会话压缩】本插件用自己的逐轮摘录替代 DSH 原生摘要（真写入需「启用 + 后端 digest」）。本页改动直接落盘到 motion-memory 配置文件并即时生效。入口：会话输入框 /mmcompress（默认预演，commit 才写入，status 看生效配置）或模型工具 memory_compress_commit。'),
+          '【运动记忆插件 · 会话压缩】本插件用自己的逐轮摘录替代 DSH 原生摘要（真写入需「启用 + 后端 digest」）。本页改动直接落盘到 motion-memory 配置文件并即时生效。入口：会话输入框 /mmcompact（留空＝直接压缩，plan＝只预演，status＝看生效配置）或模型工具 memory_compress_commit。'),
         React.createElement('div', { style: { flex: 1, overflowY: 'auto', padding: 12 } },
-          Section('① 主开关与后端', '总开关与压缩后端类型。关闭只影响压缩，不影响记忆功能。会话输入框里的 /mmcompress 可直接预演（默认）/ commit 写入 / status 看配置，不改这里的任何设置。',
+          Section('① 主开关与后端', '总开关与压缩后端类型。关闭只影响压缩，不影响记忆功能。会话输入框里的 /mmcompact 留空即直接压缩 / plan 只预演 / status 看配置，不改这里的任何设置。',
             SRow('启用会话压缩', Check({
               checked: !!c.enabled, disabled: saving,
               onChange: function (e) {
@@ -513,7 +513,7 @@ window.__ModuleLoader__.load({
                 patchLocal({ autoTrigger: v })
                 saveCompress({ autoTrigger: v }, '触发阈值已保存（批次 5 未接，暂不生效）')
               },
-            }, optList(AUTO_OPTS)), '⚠ 只存配置，当前不会自动触发：自动压缩路径仍由 DSH 原生按 80% 生效；本插件的压缩由 /mmcompress 或模型工具手动发起。'),
+            }, optList(AUTO_OPTS)), '⚠ 只存配置，当前不会自动触发：自动压缩路径仍由 DSH 原生按 80% 生效；本插件的压缩由 /mmcompact 或模型工具手动发起。'),
             SRow('手动命令', Check({
               checked: c.manualCommand !== false, disabled: saving,
               onChange: function (e) {
@@ -521,7 +521,7 @@ window.__ModuleLoader__.load({
                 patchLocal({ manualCommand: v })
                 saveCompress({ manualCommand: v }, v ? '已允许手动触发' : '已禁用手动触发')
               },
-            }), '只拦命令入口：关闭后 /mmcompress 与 /mmcompact 会被拒；模型工具 memory_compress_commit 不受影响（那是模型自己判断何时压），/mmcompress status 始终可看配置。'),
+            }), '只拦命令入口：关闭后 /mmcompact（含 plan 预演与带预算的执行）会被拒，/mmcompact status 始终可看配置；模型工具 memory_compress_commit 不受影响（那是模型自己判断何时压）。'),
             SRow('模型预选', Check({
               checked: !!c.allowModelCompress, disabled: saving,
               onChange: function (e) {

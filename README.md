@@ -12,9 +12,9 @@
 |---|---|
 | **GitHub 仓库**（推荐） | `dsh plugin --profile <profile> add github:li3-feng2-jie2/dsh-motion-memory` |
 | **本地目录** | `dsh plugin --profile <profile> add "D:\path\to\dsh-motion-memory"`（绝对路径，适用于 clone 下来自行查看/改动） |
-| **包名（npm）** | `dsh plugin --profile <profile> add dsh-motion-memory` 或 `npm i dsh-motion-memory`（v0.6.0 起已发布到 npm） |
+| **包名（npm）** | `dsh plugin --profile <profile> add dsh-motion-memory` —— v0.6.0 起已发布到 npm；**走 `dsh plugin add` 让它登记 bundle**，只跑 `npm i` 不会进 `dsh.profile.bundles` |
 
-安装后**重启 DSH**；升级用 `dsh plugin --profile <profile> update dsh-motion-memory`（或在插件页里操作）。装好后设置页会出现「运动记忆」「用户画像」「会话压缩」，对话页出现「记忆」面板，模型侧出现 `memory` / `memory_query` / `memory_add` / `memory_turn_mark` / `memory_compress_commit` 五个工具。
+安装后**重启 DSH**；升级用 `dsh plugin --profile <profile> update dsh-motion-memory`（或在插件页里操作）。装好后设置页多出「运动记忆」「会话压缩」两页，对话页多出「记忆」「用户画像」两个页签，「记忆」面板里可翻轮次总结 / 关键词 / 周期总结，模型侧出现 `memory` / `memory_query` / `memory_add` / `memory_turn_mark` / `memory_compress_commit` 五个工具。
 
 **安装排错两条**：
 
@@ -104,8 +104,9 @@
 
 **自动与半自动**：
 
-- **占用率自动触发**：上下文占用到 `compress.autoTrigger`（默认 0.8）时触发一次压缩；
-- **手动命令**：`/mmcompact`（可带临时预算 `/mmcompact 20000`、临时方案 `/mmcompact trunc`，只影响本次、不改配置）；
+- **占用率自动触发**（由 DSH 执行、本插件接手产物）：DSH 在**每一步之前**量一次会话占用，达到模型窗口的 `thresholdRatio`（默认 0.8）就调压缩引擎；本插件接管了引擎的 `compactRegion` / `summarize`，所以 `backend=digest` 时**那次自动压缩的产物就是本插件的轮次摘录**，不需要额外开关；
+- **`compress.autoTrigger` 是预留项**：它与 DSH 的阈值同值（0.8），当前不参与任何判断，改它不会改变触发时机 —— 要调触发比例请改 DSH 侧的 `thresholdRatio`（`dsh-super-code` 的 budgets）；
+- **手动命令** `/mmcompact`：**留空＝直接压缩并写入**，`plan` 只预演，`status` 看配置，`model` 让模型先重排，`trunc` 换截断方案，数字＝本次临时预算（如 `/mmcompact 20000`）—— 临时项只影响本次、不改配置（注意：与工具不同，命令留空不会先预演）；
 - **模型预选**：`model=true` 时先让模型对较早轮次给出 fold/keep/precis 取舍，没被列到的轮次仍按方案分配；模型调用失败回退自动分配，不阻断压缩；
 - **子代理纳入**：`includeSubagents` 决定子代理会话是否进池，`subagentTokens` / `subPoolTokens` 控制它在预算里的份额。
 
@@ -154,7 +155,7 @@
 ## 快速上手
 
 1. 按上面安装并重启 DSH；
-2. 设置页 →「记忆管理员」→ 选一个**本地模型**（LM Studio / Ollama 加载的 7B~9B 足够）；
+2. 设置页 →「运动记忆」→「记忆管理员（全局参数）」→ 选一个**本地模型**（LM Studio / Ollama 加载的 7B~9B 足够）；
 3. 设置页 →「对话跟踪」→ 启用、间隔设 0（每轮）；正常聊天即可自动沉淀，之后去对话页「记忆」面板看轮次总结 / 关键词 / 周期总结；
 4. 长会话想省上下文：设置页 →「会话压缩」→ 主开关打开、**后端切到 `digest`**（默认 `native` 走 DSH 自带摘要，不会用本插件的轮次方案）；需要精细控制时先 `memory_turn_mark` 再 `memory_compress_commit`。
 
