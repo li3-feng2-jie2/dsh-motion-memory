@@ -875,7 +875,7 @@ window.__ModuleLoader__.load({
             })
                 } }, '下载更新'),
         ),
-                    React.createElement('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', marginTop: 6, whiteSpace: 'pre-wrap' } }, '说明：版本检查按 npm 官方 → npm 镜像 → GitHub 依次尝试，三个都不通才报「联网不可用」。更新分两种走法——① 松目录/git 副本：「下载更新」先拉 npm 包（约 370KB，包内自带 MANIFEST 逐文件 sha256 校验），npm 不可用再降级 GitHub 清单；都只写暂存区（.motion-memory-pending），重启 DSH 后自检激活（旧文件备份在 .motion-memory-bak）。② 包管理器安装的副本（位于 node_modules 内）：不给就地覆盖，按钮变成「交给 DSH 更新」，由 DSH 的 pluginManager 执行 pnpm add（写 lock、失败回滚），重启生效。下载前仍过更新范围门（updatePolicy）；npm 源拿不到适配表时会标注「未复核适配表」。'),
+                    React.createElement('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', marginTop: 6, whiteSpace: 'pre-wrap' } }, '说明：检查按 npm → 镜像 → GitHub 依次尝试，都不通才报「联网不可用」。松目录副本的「下载更新」只写暂存区、重启后激活；node_modules 副本走「交给 DSH 更新」（pnpm）。详见 README。'),
       ))
 
       return React.createElement('div', { style: { maxWidth: 640 } },

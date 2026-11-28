@@ -3,7 +3,7 @@
     "files": {
         "COMPAT.md": "sha256:d3327c6c6c229a7a9df24b78c074c65b9009b505b3167474a96cc78ccbabbc2a",
         "LICENSE": "sha256:d31b7024c5dd054a289d0a7d8bf7c2ae2d6374f38b1c656ace03f864766f9061",
-        "README.md": "sha256:6d1f7ba2bd655b3525e5c571827268e26b86573e90259e9502f8a8af7abf5459",
+        "README.md": "sha256:746154585f4b22ca8c2138125f15ffba2e27a3667679ca9c8a58103fe1d37727",
         "SETTINGS.md": "sha256:2fe41c7d6bac8d2b155398e1fb202da70621cab2f2524c16d4cd868a6f1f3484",
         "compat.json": "sha256:7a551178a629d08a1b474e8bdf49f9aa265f7e2fa80a985d439df19e1a3d1aae",
         "cordis.patch.yml": "sha256:7a2aa8ed19eddb6b9b5f42f70d6393c3c6ce4cc5059b59d6bf78826115caf3ac",
@@ -19,7 +19,7 @@
         "mm-profile/locale/en.json": "sha256:479e91e2f6ed6b39dfc822da5de95de184d3a05c9f33d439009da0f064fc1fcd",
         "mm-profile/locale/zh.json": "sha256:c19ebe1ff2a73a0876795e1a8cff89bdd9046e72a220c394e33a07b2524edd74",
         "mm-profile/package.json": "sha256:74f79b7e71179063453d1ee9b5ccb784301ede2c20cf827a51bbecb1b7a3f424",
-        "mm-settings/client.js": "sha256:26ac2e2d5c9341a8fffe1294c7d16d38be5761bd74a9abc1aab7860648d01ad1",
+        "mm-settings/client.js": "sha256:d1fda1f33ec918ce984e0134c5a2445c1611bff7ad83e0015c1b31455bf4f4f2",
         "mm-settings/index.js": "sha256:aa2cf7509b5b89709e33d96ef956c4cc3e6810124e50a8c1eda88d16acc6331a",
         "mm-settings/locale/en.json": "sha256:cb59bf27c383c84eeeec246c39d33f56ad3f1e6128ef31182ccfd685b7a106d5",
         "mm-settings/locale/zh.json": "sha256:138bc02771e6739c0eefd49261552b23fce807e94e4ed2f8ae239916437bcde9",
