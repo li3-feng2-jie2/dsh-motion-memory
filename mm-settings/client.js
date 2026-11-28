@@ -861,14 +861,21 @@ window.__ModuleLoader__.load({
             setBusy(true)
             callHost('mm-update-check', { force: true }).then(function (r) { setUpdateInfo(r || { text: '（无返回）' }) }).catch(function (e) { setUpdateInfo({ text: '检查失败：' + String((e && e.message) || e) }) }).finally(function () { setBusy(false) })
           } }, '检查更新'),
-          Button({ disabled: busy || updateBusy || !(updateInfo && updateInfo.hasUpdate), onClick: function () {
+          (updateInfo && updateInfo.kind === 'node_modules')
+            ? Button({ disabled: busy || updateBusy || !(updateInfo && updateInfo.hasUpdate), onClick: function () {
+                  askConfirm('确认交给 DSH 插件管理器升级？它会执行 pnpm add（改 profile 的 package.json 与 lock），已装过的包再装一次即升级；完成后请重启 DSH。', function () {
+              setUpdateBusy(true)
+              callHost('mm-update-via-manager', {}).then(function (r) { setUpdateInfo(r || { text: '（无返回）' }) }).catch(function (e) { setUpdateInfo({ text: '升级失败：' + String((e && e.message) || e) }) }).finally(function () { setUpdateBusy(false) })
+            })
+                } }, '交给 DSH 更新')
+            : Button({ disabled: busy || updateBusy || !(updateInfo && updateInfo.hasUpdate), onClick: function () {
                   askConfirm('确认下载更新？只把新版文件放进暂存区，不改动当前运行的插件；重启 DSH 后由插件自检激活。', function () {
               setUpdateBusy(true)
               callHost('mm-update', {}).then(function (r) { setUpdateInfo(r || { text: '（无返回）' }) }).catch(function (e) { setUpdateInfo({ text: '更新失败：' + String((e && e.message) || e) }) }).finally(function () { setUpdateBusy(false) })
             })
                 } }, '下载更新'),
         ),
-                    React.createElement('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', marginTop: 6, whiteSpace: 'pre-wrap' } }, '说明：更新分两步——①「下载更新」只把新版文件下载到插件目录的暂存区（.motion-memory-pending），不动正在运行的版本；② 重启 DSH 后插件启动自检激活（旧文件备份在 .motion-memory-bak），再重启一次加载新代码。只在本机 DSH 的配对范围内下载；插件由包管理器安装（位于 node_modules 内）时不支持就地激活，请用 DSH 插件页更新。'),
+                    React.createElement('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', marginTop: 6, whiteSpace: 'pre-wrap' } }, '说明：版本检查按 npm 官方 → npm 镜像 → GitHub 依次尝试，三个都不通才报「联网不可用」。更新分两种走法——① 松目录/git 副本：「下载更新」先拉 npm 包（约 370KB，包内自带 MANIFEST 逐文件 sha256 校验），npm 不可用再降级 GitHub 清单；都只写暂存区（.motion-memory-pending），重启 DSH 后自检激活（旧文件备份在 .motion-memory-bak）。② 包管理器安装的副本（位于 node_modules 内）：不给就地覆盖，按钮变成「交给 DSH 更新」，由 DSH 的 pluginManager 执行 pnpm add（写 lock、失败回滚），重启生效。下载前仍过更新范围门（updatePolicy）；npm 源拿不到适配表时会标注「未复核适配表」。'),
       ))
 
       return React.createElement('div', { style: { maxWidth: 640 } },

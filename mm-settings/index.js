@@ -1664,6 +1664,12 @@ export function apply(ctx) {
         if (!api || typeof api.updateApply !== 'function') return { ok: false, text: 'motionMemoryApi 服务不可用' }
         return api.updateApply()
       }
+      case 'mm-update-via-manager': {
+        // 副本在 node_modules 里：交给 DSH 插件管理器（pnpm add）升级，插件自己不动文件
+        const api = ctx.get('motionMemoryApi')
+        if (!api || typeof api.updateViaManager !== 'function') return { ok: false, text: 'motionMemoryApi 服务不可用' }
+        return api.updateViaManager()
+      }
       case 'mm-active-read': {
         // 活跃记忆：指定智能体优先（活跃页单选）；否则按当前会话解析
         const api = ctx.get('motionMemoryApi')

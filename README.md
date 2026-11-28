@@ -1,4 +1,4 @@
-# 运动记忆（Motion Memory）v0.6.0
+# 运动记忆（Motion Memory）v0.6.1
 
 > 适配 DeepSeek Harness（DSH）的记忆管理插件。**两类能力**：把会话沉淀成**跨会话**的长期记忆，以及在同一会话内做**上下文压缩与回溯查询**。全程**本地存储、本地模型、可控可查**。
 
@@ -145,12 +145,16 @@
 
 ## 版本与更新
 
-- **检查**：启动 8 秒后 + 每 12 小时一次（设置页可关）；手动入口：设置页「版本与更新」或 `memory cmd=update`（只读，不改任何文件）。
-- **下载**：按钮「下载更新」或 `memory cmd=update action=download` —— 按远端 `MANIFEST.json` 把缺失/变化的文件下载到插件目录的暂存区 `.motion-memory-pending/`，逐个校验 sha256，**不触碰当前插件文件**；git 工作副本形态只执行 `git fetch`（不动工作区）。
+**npm 优先、GitHub 兜底**：检查更新按 `registry.npmjs.org` → `registry.npmmirror.com`（国内镜像）→ `raw.githubusercontent.com` 依次尝试，各 8 秒超时，命中即停；**三个都不通才报「联网不可用」并停止**（不会误报"已是最新"）。
+
+- **检查**：启动 8 秒后 + 每 12 小时一次（设置页可关）；手动入口：设置页「版本与更新」或 `memory cmd=update`（只读，不改任何文件）。结果里会标出**来源**（`来源 npm` / `npm 镜像` / `GitHub`）。
+- **下载分两种走法，看副本装在哪**：
+  - **松目录 / git 副本** → 按钮「下载更新」：先拉 **npm 包**（≈370KB，一次请求，内置解压后用包内 `MANIFEST.json` 逐文件校验 sha256，并用包内 `compat.json` 再过一次更新范围门）；npm 不可用才降级为按 GitHub `MANIFEST.json` 逐文件下载。两者都**只写暂存区** `.motion-memory-pending/`，不触碰当前插件文件；git 工作副本形态只执行 `git fetch`（不动工作区）。
+  - **包管理器安装的副本**（`node_modules` 内）→ 按钮自动变成 **「交给 DSH 更新」**：调 DSH 自己的插件管理器 `installBundle`（内部 `pnpm add`，已装过再装一次即升级，写 lock、失败回滚），重启生效。插件**不会**自己往 pnpm 缓存里写文件。
 - **激活**：重启 DSH 后插件启动自检发现完整暂存 → 备份旧文件到 `.motion-memory-bak/` → 原子替换 → 同步版本号。**本次仍由旧代码运行**，控制台会提示"请再重启一次加载新代码"。
-- 命令入口：`action=check`（默认）· `download`（下载）· `activate`（立即激活）· `status`（待激活状态）。
-- **更新范围门**（配置项 `updatePolicy`：`exact` / `epoch`（默认）/ `family`）：只把"适配本机 DSH"的远端版本当更新目标，放宽依据是 `compat.json` 的 `iface`——最新版适配别的 DSH 时不提示升级。
-- **由包管理器安装**（用「添加插件」装进 `node_modules`）的插件**不支持就地激活**：写它会污染 pnpm store。那类安装请用 DSH 插件页 / `dsh plugin update` 升级；插件会直接拒绝并提示。
+- 命令入口：`action=check`（默认）· `download`（下载）· `manager`（交给 DSH 升级）· `activate`（立即激活）· `status`（待激活状态）。
+- **更新范围门**（配置项 `updatePolicy`：`exact` / `epoch`（默认）/ `family`）：只把"适配本机 DSH"的远端版本当更新目标，放宽依据是 `compat.json` 的 `iface`——最新版适配别的 DSH 时不提示升级。npm 源拿不到适配表时会标注「未复核适配表」，把判断权交给你。
+- **由包管理器安装**的副本也可以直接用 `dsh plugin --profile <profile> add dsh-motion-memory@latest` 升级（CLI 把参数转发给 pnpm）；插件自身拒绝就地写。自 **v0.6.1** 起 npm 包里随包携带 `MANIFEST.json`，所以"只有 npm 可达"的环境也能装到带哈希校验的更新。
 
 ## 快速上手
 

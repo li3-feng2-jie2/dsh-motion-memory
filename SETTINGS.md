@@ -250,3 +250,20 @@
 | 允许模型预选 `allowModelCompress` | 关 | 打开后每次压缩前自动让模型做一次取舍（多一次模型调用） |
 
 **与跨会话记忆的分工**：压缩只处理"当前会话的上下文窗口"，不写记忆文件、不进 `sourceChain`；想让某轮内容长期留下，仍然走对话跟踪 / 周期总结（第一章那套）。
+
+## 十一、更新链路（npm 优先，GitHub 兜底）
+
+检查更新按 **npm 官方 → npm 国内镜像 → GitHub raw** 顺序尝试（各 8 秒超时，命中即停）；三个都不通就报「检查更新失败：联网不可用」并停止，后续请求一个不发。
+
+| 步骤 | 松目录 / git 副本 | node_modules 副本（插件页装的） |
+|---|---|---|
+| 检查 | 三源取版本号，来源写进结果（`来源 npm` / `npm 镜像` / `GitHub`） | 同左 |
+| 下载 | 先拉 npm 包（`dist.tarball`，≈370KB）→ 内置解压 → 包内 `MANIFEST.json` 逐文件 sha256 → 包内 `compat.json` 过范围门；npm 不可用才降级 GitHub 清单 | 不下载：按钮变「交给 DSH 更新」 |
+| 执行 | 写 `.motion-memory-pending/`，重启 DSH 后自检激活 | `pluginManager.installBundle(<包名>)` → pnpm add（写 lock、失败回滚），重启生效 |
+| 失败 | 两个源都失败 → 报错，零写入 | pnpm 报错原样回报（含 `pendingBuilds` 待放行清单） |
+
+命令入口：`memory cmd=update action=manager` 等同于设置页的「交给 DSH 更新」；`action=download` 走自己的下载路径。
+
+`updatePolicy` 门在两处生效：GitHub 源在**检查阶段**用远端 `compat.json` 判定；npm 源在**下载阶段**用包内 `compat.json` 判定。npm 源连适配表都拿不到时标注「未复核适配表」，仅按版本号提示。
+
+> 自 **v0.6.1** 起 npm 包内随包携带 `MANIFEST.json`（`files` 字段已列入）—— 「只有 npm 可达」的环境也能拿到带逐文件哈希校验的更新；若某次打包漏了它，代码会自动降级到 GitHub 清单，不会卡死。

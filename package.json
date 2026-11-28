@@ -1,6 +1,6 @@
 {
   "name": "dsh-motion-memory",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "运动记忆 Motion Memory — DeepSeek Harness 本地记忆管理插件：跨会话记忆（对话跟踪 + 周期总结 + 可溯源沉淀）与同会话上下文处理（会话压缩 + 回溯查询）。",
   "type": "module",
   "main": "motion-memory.js",
@@ -27,7 +27,8 @@
     "COMPAT.md",
     "README.md",
     "SETTINGS.md",
-    "LICENSE"
+    "LICENSE",
+    "MANIFEST.json"
   ],
   "repository": {
     "type": "git",

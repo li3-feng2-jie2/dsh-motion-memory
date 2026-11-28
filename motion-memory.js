@@ -232,11 +232,16 @@ export function apply(ctx) {
   }
 
   // 版本更新域（C 档拆分）：execGit/checkUpdate/applyUpdate/memCmdUpdate/startAutoUpdateCheck
-  const update = createUpdate(core, { execFileCb, createHash, probeIface })
+  const update = createUpdate(core, {
+    execFileCb, createHash, probeIface,
+    // v0.6.1：副本装在 node_modules 里时，升级交给 DSH 自己的插件管理器（pnpm add + 写 lock + 失败回滚）
+    getPluginManager: () => { try { return ctx.get('pluginManager') } catch (e) { return null } },
+  })
   const {
     UPDATE_PROJECT_URL, execGit, pluginVersionInfo, compareVersions, checkUpdate,
     applyUpdate, downloadUpdateFromManifest, cleanupUpdateCache, rmSyncSafe, rmRecursiveSafe,
     memCmdUpdate, autoUpdateCheck, startAutoUpdateCheck, localPairing, activatePendingUpdate, readPending,
+    remoteVersions, updateViaManager, installKind,
   } = update
 
   // 活跃记忆域（C 档拆分）：readTurnUserText 为跨域依赖（adminCfg 已归 core），组装时传入
@@ -3193,6 +3198,15 @@ export function apply(ctx) {
     async updateApply() {
       await ready().catch(() => {})
       return applyUpdate()
+    },
+    // 交给 DSH 插件管理器升级（副本在 node_modules 里时唯一正确的做法）
+    async updateViaManager() {
+      await ready().catch(() => {})
+      return updateViaManager()
+    },
+    // 当前副本形态（node_modules / git / dir）：设置页据此决定按钮走哪条路
+    installKind() {
+      try { return installKind() } catch (e) { return 'unknown' }
     },
     // 轮次重新总结（同步直调模型，当场等返回；mode=current/at-time 双模式）
     async turnRereview(args) {

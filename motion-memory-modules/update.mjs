@@ -7,6 +7,8 @@
  */
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync, readdirSync, rmSync, rmdirSync, unlinkSync } from 'node:fs'
+// npm 包是 .tgz（gzip + tar）：只解 gzip，tar 用本模块的最小解析器（不引第三方依赖）
+import { gunzipSync } from 'node:zlib'
 // 版本配对域（纯函数 + 本机 DSH 版本探测）：检查更新的提示按"插件版本 ↔ DSH 版本"口径给出
 import { loadCompatTable, pluginVersionOf, detectDshVersion, evaluatePairing, pairingLine, cmpVer, normPolicy, policyLabel, pairingLevel, levelLabel, updateTarget } from './compat.mjs'
 import { normAbs } from './core.mjs'
@@ -31,6 +33,50 @@ export function safeRel(base, rel) {
   return r
 }
 
+/**
+ * 最小 tar 解析（导出以便自测）：把 npm 的 `.tgz` 解成 [{ path, buf }]。
+ *
+ * 只认 regular file，跳过目录 / 链接 / 设备节点；支持 GNU 长名（typeflag 'L'）与
+ * pax 头（'x'/'g' 里的 `path=`），因为 npm 打出来的包偶尔会带 pax 头。
+ * 不校验头部 checksum —— 每个文件最终都要过 MANIFEST 的 sha256，那是更强的校验。
+ * 路径**保持包内原样**（带 `package/` 前缀），由调用方决定剥不剥。
+ *
+ * @param {Buffer} gz .tgz 原始字节
+ * @returns {{path:string, buf:Buffer}[]}
+ */
+export function gunzipUntar(gz) {
+  const raw = gunzipSync(Buffer.from(gz))
+  const out = []
+  let off = 0
+  let pendingName = ''
+  const cstr = (b, s, e) => { let i = s; while (i < e && b[i] !== 0) i++; return b.slice(s, i).toString('utf8') }
+  while (off + 512 <= raw.length) {
+    const h = raw.subarray(off, off + 512)
+    let zero = true
+    for (let i = 0; i < 512; i++) { if (h[i] !== 0) { zero = false; break } }
+    if (zero) break                                   // 全零块 = 归档结束
+    const name = cstr(h, 0, 100)
+    const prefix = cstr(h, 345, 500)
+    const size = parseInt(cstr(h, 124, 136).trim() || '0', 8) || 0
+    const type = h[156] === 0 ? '0' : String.fromCharCode(h[156])
+    const dataStart = off + 512
+    const dataEnd = Math.min(dataStart + size, raw.length)
+    off = dataStart + Math.ceil(size / 512) * 512      // 数据区按 512 对齐
+    let full = prefix ? prefix + '/' + name : name
+    if (pendingName) { full = pendingName; pendingName = '' }
+    if (type === 'L') { pendingName = raw.slice(dataStart, dataEnd).toString('utf8').replace(/\0+$/, ''); continue }
+    if (type === 'x' || type === 'g') {
+      const pax = raw.slice(dataStart, dataEnd).toString('utf8')
+      const m = pax.match(/(?:^|\n)\d+ path=([^\n]+)/)
+      if (m) pendingName = m[1]
+      continue
+    }
+    if (type !== '0' && type !== '7') continue          // 目录(5)/符号链接(2)/硬链接(1) 一律跳过
+    out.push({ path: full, buf: raw.slice(dataStart, dataEnd) })
+  }
+  return out
+}
+
 export function createUpdate(core, deps) {
   const { execFileCb, createHash, probeIface } = deps || {}
   const {
@@ -39,6 +85,45 @@ export function createUpdate(core, deps) {
   } = core
 
   const UPDATE_PROJECT_URL = 'https://github.com/li3-feng2-jie2/dsh-motion-memory'
+  // npm 上的正式包名（本机合并包变体 dsh-motion-memory-bundle 不参与更新，更新只认它）
+  const NPM_PACKAGE = 'dsh-motion-memory'
+  /**
+   * 三源版本探测：**npm 官方 → npm 国内镜像 → GitHub raw**，顺序尝试、命中即停。
+   * 前两个是 registry 的 latest 文档，自带 dist.tarball，下载路径可直接用；GitHub 只给版本号。
+   * 三个都失败才判「联网不可用」——按用户要求，此时停止检查，不再发任何请求。
+   */
+  const REMOTE_SOURCES = [
+    { id: 'npmjs', label: 'npm', registry: true, url: () => 'https://registry.npmjs.org/' + NPM_PACKAGE + '/latest' },
+    { id: 'npmmirror', label: 'npm 镜像', registry: true, url: () => 'https://registry.npmmirror.com/' + NPM_PACKAGE + '/latest' },
+    { id: 'github', label: 'GitHub', registry: false, url: () => 'https://raw.githubusercontent.com/li3-feng2-jie2/dsh-motion-memory/main/package.json' },
+  ]
+  /**
+   * 依次问三个源要版本号。
+   * @returns {Promise<{ok:boolean, version:string, source:string, sourceLabel:string, registry:boolean, tarball:string, tried:object[]}>}
+   */
+  async function remoteVersions() {
+    const tried = []
+    for (const s of REMOTE_SOURCES) {
+      try {
+        const resp = await fetch(s.url(), { signal: AbortSignal.timeout(8000), headers: { accept: 'application/json' } })
+        if (!resp || !resp.ok) { tried.push({ id: s.id, ok: false, why: 'HTTP ' + (resp && resp.status) }); continue }
+        const j = await parseRemoteJson(resp)
+        const version = String((j && j.version) || '')
+        if (!version) { tried.push({ id: s.id, ok: false, why: '响应里没有 version' }); continue }
+        tried.push({ id: s.id, ok: true, why: '' })
+        return {
+          ok: true, version, source: s.id, sourceLabel: s.label, registry: !!s.registry,
+          tarball: (j && j.dist && j.dist.tarball) ? String(j.dist.tarball) : '', tried,
+        }
+      } catch (e) { tried.push({ id: s.id, ok: false, why: String((e && e.message) || e) }) }
+    }
+    return { ok: false, version: '', source: '', sourceLabel: '', registry: false, tarball: '', tried }
+  }
+  // 三源全失败时的提示（逐源写原因，便于区分「网络不通」与「包名/文档异常」）
+  function sourcesTriedText(tried) {
+    const list = (tried || []).map(t => t.id + '：' + (t.why || '失败')).join('；')
+    return '检查更新失败：联网不可用（npm / 镜像 / GitHub 均不可达）' + (list ? '\n' + list : '')
+  }
 
   // 只对「确实是本插件仓库」的工作副本做 fetch/merge。插件常被 clone 进用户自己的仓库目录，
   // 旧实现只看「上溯能找到 .git」就动手，于是每次启动都会 fast-forward 那个仓库。
@@ -190,21 +275,38 @@ export function createUpdate(core, deps) {
   async function checkUpdate() {
     const dir = pluginGitDir()
     const lp = localPairing()
+    // 先问三源（npm → 镜像 → GitHub）：全失败就到此为止，后面的请求一个都不发
+    const rv = await remoteVersions()
+    const srcNote = rv.ok ? '\n版本来源：' + rv.sourceLabel : ''
+    const kind = installKind()
     if (dir) {
       const info = await pluginVersionInfo()
       const fet = await execGit(['fetch', 'origin'], { cwd: dir, timeout: 30000 })
-      if (!fet.ok) return { ok: false, text: '检查更新失败：' + fet.error + '（请确认 git 与网络可用）\n' + lp.text + '\n项目地址：' + info.projectUrl, info, pairing: lp, projectUrl: info.projectUrl }
+      if (!fet.ok) {
+        // GitHub 不可达但 npm 可用：仍能告诉用户「有新版」，只是 git 副本必须等 GitHub 才能合并
+        if (rv.ok && cmpVer(rv.version, lp.plugin) > 0) {
+          return {
+            ok: true, hasUpdate: false, behind: 0, mode: 'git', eligible: false, remoteVersion: rv.version, kind,
+            info, pairing: lp, projectUrl: info.projectUrl,
+            text: '本机 v' + lp.plugin + ' · 远端已有 v' + rv.version + '（' + rv.sourceLabel + '），但 git 副本更新需要 GitHub 可达：' + fet.error +
+              '\n' + pairingLine(lp) + pendingLine(),
+          }
+        }
+        if (!rv.ok) return { ok: false, text: sourcesTriedText(rv.tried) + '\n' + lp.text + '\n项目地址：' + info.projectUrl, info, pairing: lp, projectUrl: info.projectUrl, mode: 'git', kind }
+        return { ok: false, text: '检查更新失败：' + fet.error + '（请确认 git 与网络可用）\n' + lp.text + '\n项目地址：' + info.projectUrl, info, pairing: lp, projectUrl: info.projectUrl, kind }
+      }
       const behind = await execGit(['rev-list', '--count', 'HEAD..@{u}'], { cwd: dir })
       const latest = await execGit(['log', '-1', '--format=%h %s', '@{u}'], { cwd: dir })
       const behindN = behind.ok ? (Number(behind.out) || 0) : 0
       // ── 更新范围门（用户 2026-09-19 要求）：只把"与本机 DSH 配对（按 updatePolicy 放宽）"的远端版本当作可更新目标 ──
-      const remoteVer = await remoteVersionOf(dir)
+      // 版本号取仓库 @{u}（最具权威）；仓库读不到时退回三源的结果
+      const remoteVer = (await remoteVersionOf(dir)) || (rv.ok ? rv.version : '')
       const remoteTable = (behindN > 0 || remoteVer) ? await remoteCompatTable(dir) : null
       const level = remoteVer ? pairingLevel(remoteTable || loadCompatTable(pluginDir()), remoteVer, lp.dshVersion, lp.policy) : ''
       const newer = !!remoteVer && cmpVer(remoteVer, lp.plugin) > 0
       const canUpdate = newer && !!level
       return {
-        ok: true, hasUpdate: canUpdate, behind: behindN, mode: 'git', eligible: !!level, remoteVersion: remoteVer,
+        ok: true, hasUpdate: canUpdate, behind: behindN, mode: 'git', eligible: !!level, remoteVersion: remoteVer, kind,
         info: Object.assign({}, info, { latest: latest.ok ? latest.out : '' }),
         pairing: lp,
         projectUrl: info.projectUrl,
@@ -217,29 +319,24 @@ export function createUpdate(core, deps) {
           '\n' + pairingLine(lp) + pendingLine(),
       }
     }
-    // 非 git 分支：版本号判断（手动复制安装）。远端版本 = GitHub raw 的 package.json version
+    // 非 git 分支（手动复制 / 包管理器安装）：版本号来自三源，npm 命中时还能拿到 tarball
     const localPkg = readJsonFileNative(p(pluginDir(), 'package.json'))
     const localVer = (localPkg && localPkg.version) || '0.1.0'
-    let remoteVer = ''
-    let remoteUrl = ''
-    try {
-      const r = await fetch('https://raw.githubusercontent.com/li3-feng2-jie2/dsh-motion-memory/main/package.json', { signal: AbortSignal.timeout(15000) })
-      if (r && r.ok) {
-        const rj = await parseRemoteJson(r)
-        remoteVer = (rj && rj.version) || ''
-        remoteUrl = (rj && rj.repository && rj.repository.url) ? String(rj.repository.url).replace(/^git\+/, '').replace(/\.git$/, '') : UPDATE_PROJECT_URL
-      }
-    } catch (e) { return { ok: false, text: '检查更新失败：' + ((e && e.message) || e) + '（请确认网络可用）\n' + lp.text + '\n项目地址：' + UPDATE_PROJECT_URL, info: null, pairing: lp, projectUrl: UPDATE_PROJECT_URL, mode: 'version' } }
-    if (!remoteVer) return { ok: false, text: '检查更新失败：无法获取远端版本号\n' + lp.text + '\n项目地址：' + UPDATE_PROJECT_URL, info: null, pairing: lp, projectUrl: UPDATE_PROJECT_URL, mode: 'version' }
+    if (!rv.ok) return { ok: false, text: sourcesTriedText(rv.tried) + '\n' + lp.text + '\n项目地址：' + UPDATE_PROJECT_URL, info: null, pairing: lp, projectUrl: UPDATE_PROJECT_URL, mode: 'version', kind }
+    const remoteVer = rv.version
+    const remoteUrl = UPDATE_PROJECT_URL
     const cmp = compareVersions(remoteVer, localVer)
     // 更新范围门：远端最新版本必须落在本机 DSH 允许的范围内（否则不提示更新——更新会把人拖到不配对的版本）
+    // 适配表只有 GitHub 那张能给：npm 源命中而 GitHub 不可达时拿不到表 → 按版本号放行，但文案里明确标注「未复核」
     const remoteTable = cmp > 0 ? await remoteCompatTable('') : null
     const level = cmp > 0 ? pairingLevel(remoteTable || loadCompatTable(pluginDir()), remoteVer, lp.dshVersion, lp.policy) : ''
-    const canUpdate = cmp > 0 && !!level
+    const unchecked = cmp > 0 && !remoteTable
+    const canUpdate = cmp > 0 && (!!level || unchecked)
     // 版本不一致且在范围内 → 再拉 MANIFEST 做结构/哈希对比，检查阶段就给出差异清单
+    // （包管理器安装的副本不能就地覆盖，差异清单没意义，跳过省一次请求）
     let diffText = ''
     let diffCount = 0
-    if (canUpdate) {
+    if (canUpdate && kind !== 'node_modules') {
       try {
         const mf = await fetch('https://raw.githubusercontent.com/li3-feng2-jie2/dsh-motion-memory/main/MANIFEST.json', { signal: AbortSignal.timeout(20000) })
         if (mf && mf.ok) {
@@ -269,15 +366,19 @@ export function createUpdate(core, deps) {
       } catch (e) {}
     }
     return {
-      ok: true, hasUpdate: canUpdate, behind: canUpdate ? 1 : 0, mode: 'version', diffCount, eligible: !!level, remoteVersion: remoteVer,
-      info: { git: false, version: localVer, remoteVersion: remoteVer, projectUrl: remoteUrl || UPDATE_PROJECT_URL },
+      ok: true, hasUpdate: canUpdate, behind: canUpdate ? 1 : 0, mode: 'version', diffCount, eligible: !!level || unchecked, remoteVersion: remoteVer,
+      kind, source: rv.source, sourceLabel: rv.sourceLabel, uncheckedTable: unchecked,
+      info: { git: false, version: localVer, remoteVersion: remoteVer, projectUrl: remoteUrl || UPDATE_PROJECT_URL, source: rv.source },
       pairing: lp,
       projectUrl: remoteUrl || UPDATE_PROJECT_URL,
       text: '本机 v' + localVer +
         (canUpdate
-          ? ' · 可更新至 v' + remoteVer + '（' + levelLabel(level) + '）' + diffText
+          ? ' · 可更新至 v' + remoteVer + '（' + (level ? levelLabel(level) : '未复核适配表') + '，来源 ' + rv.sourceLabel + '）' +
+            (kind === 'node_modules'
+              ? '\n点"交给 DSH 更新"由插件管理器升级（pnpm 安装，重启生效）'
+              : diffText)
           : cmp > 0
-            ? ' · ' + (remoteTable ? notEligibleReason(remoteTable, remoteVer, lp.dshVersion) : '远端适配表取不到，按 fail-closed 不提示更新')
+            ? ' · ' + (remoteTable ? notEligibleReason(remoteTable, remoteVer, lp.dshVersion) : '远端 v' + remoteVer + ' 有新版但适配表读不到，按 fail-closed 不提示更新')
             : ' · 已是最新') +
         '\n' + pairingLine(lp) + pendingLine(),
     }
@@ -289,22 +390,26 @@ export function createUpdate(core, deps) {
     const lp = localPairing()
     let remoteVer = ''
     let remoteTable = null
+    let unchecked = false
     if (dir) {
       await execGit(['fetch', 'origin'], { cwd: dir, timeout: 30000 })
       remoteVer = await remoteVersionOf(dir)
       remoteTable = await remoteCompatTable(dir)
     } else {
-      try {
-        const r = await fetch('https://raw.githubusercontent.com/li3-feng2-jie2/dsh-motion-memory/main/package.json', { signal: AbortSignal.timeout(15000) })
-        if (r && r.ok) { const rj = await parseRemoteJson(r); remoteVer = String((rj && rj.version) || '') }
-      } catch (e) { return { ok: false, updateBlocked: true, text: '更新已阻止：拿不到远端版本信息' } }
+      // 三源探测：npm 官方 → 镜像 → GitHub；全失败即中断（用户要求：都失败就当联网失败停止）
+      const rv = await remoteVersions()
+      if (!rv.ok) return { ok: false, updateBlocked: true, text: sourcesTriedText(rv.tried) }
+      remoteVer = rv.version
+      // 适配表只有 GitHub 那张能给：拿不到时，若版本来自 npm registry 就按「未复核」放行，
+      // 否则国内网络环境（GitHub 常不可达）永远无法更新。
       remoteTable = await remoteCompatTable('')
+      unchecked = !remoteTable && rv.registry
     }
       if (!remoteVer) return { ok: false, updateBlocked: true, text: '更新已阻止：拿不到远端版本号' }
             if (cmpVer(remoteVer, lp.plugin) <= 0) return { ok: true, noop: true, pairing: lp, text: '已是最新（v' + lp.plugin + '）' }
-      if (!remoteTable) return { ok: false, updateBlocked: true, text: '更新已阻止：拿不到远端适配表，按 fail-closed 不更新\n' + lp.text }
-    const level = pairingLevel(remoteTable, remoteVer, lp.dshVersion, lp.policy)
-    if (!level) {
+      if (!remoteTable && !unchecked) return { ok: false, updateBlocked: true, text: '更新已阻止：拿不到远端适配表，按 fail-closed 不更新\n' + lp.text }
+    const level = remoteTable ? pairingLevel(remoteTable, remoteVer, lp.dshVersion, lp.policy) : ''
+    if (remoteTable && !level) {
       const r = evaluatePairing(remoteTable, remoteVer, lp.dshVersion)
       return {
         ok: false, updateBlocked: true, remoteVersion: remoteVer,
@@ -312,7 +417,7 @@ export function createUpdate(core, deps) {
             '\n要装的话：换配对的版本，或在设置页调整更新范围。',
       }
     }
-    return { ok: true, remoteVersion: remoteVer, level, pairing: lp }
+    return { ok: true, remoteVersion: remoteVer, level, unchecked, pairing: lp }
   }
   // ── 两阶段更新（用户定调 2026-09-25）──────────────────────────────────────
   // ① 下载：只把新版文件放进插件目录旁的暂存区（.motion-memory-pending/），
@@ -330,6 +435,19 @@ export function createUpdate(core, deps) {
     } catch (e) { return null }
   }
   function insideNodeModules(dir) { return /[\\/]node_modules[\\/]/i.test(String(dir || '')) }
+  /**
+   * 副本形态决定「谁来更新」：
+   *   node_modules → pnpm/DSH 托管，只能交给插件管理器（installBundle）升级，插件自己不写
+   *   git          → 自己的 ff-only 合并流程
+   *   dir          → 松目录：自己的清单/压缩包覆盖流程
+   */
+  function installKind() {
+    const dir = pluginDir()
+    if (!dir) return 'unknown'
+    if (insideNodeModules(dir)) return 'node_modules'
+    if (pluginGitDir()) return 'git'
+    return 'dir'
+  }
   function pendingLine() {
     const m = readPending()
     if (!m) return ''
@@ -360,6 +478,20 @@ export function createUpdate(core, deps) {
         writeFileSync(pendingMetaPath(), JSON.stringify({ mode: 'git', version: rv || String(behind.ok ? behind.out : ''), at: nowIso(), files: [] }, null, 2) + '\n', 'utf8')
       } catch (e) {}
       return { ok: true, downloaded: true, text: '已下载远端引用（落后 ' + (behind.ok ? behind.out : '?') + ' 个提交），未改动工作区文件。请重启 DSH，重启后自检执行 ff-only 合并激活。' }
+    }
+    // 非 git：先试 npm 包（单请求 + 包内自带清单），不可用再降级 GitHub 清单
+    const kind = installKind()
+    if (kind === 'node_modules') {
+      return { ok: false, text: '当前插件由包管理器安装（目录在 node_modules 内），就地写会污染包缓存。请点"交给 DSH 更新"，或执行 dsh plugin --profile <profile> add ' + NPM_PACKAGE + '@latest。' }
+    }
+    const rv = await remoteVersions()
+    if (rv.ok && rv.tarball) {
+      const rn = await downloadUpdateFromNpm(rv)
+      if (rn && rn.ok) return rn
+      if (rn && !rn.fallback) return rn                 // 硬失败（哈希不符/适配门拒绝）：不降级，直接报
+      const g = await downloadUpdateFromManifest()
+      if (g && g.ok) return g
+      return { ok: false, text: ((g && g.text) || '下载失败') + '\n（npm 路径：' + ((rn && rn.text) || '不可用') + '）' }
     }
     return downloadUpdateFromManifest()
   }
@@ -407,6 +539,104 @@ export function createUpdate(core, deps) {
     } catch (e) {
       return { ok: false, text: '下载失败：' + ((e && e.message) || e) + '（未改动插件）' }
     }
+  }
+  /**
+   * npm 包驱动的下载（松目录副本）：拉 registry 的 .tgz → 解压 → 用**包内** MANIFEST 逐文件校验 → 写暂存区。
+   * 相比逐文件拉 raw：一次请求、体积更小（≈370KB vs 1.3MB）、国内镜像更快；哈希仍以 MANIFEST 为准。
+   * 任何一环不可用就返回 `fallback:true`，由调用方降级走 GitHub 清单路径。
+   */
+  async function downloadUpdateFromNpm(rv) {
+    const base = pluginDir()
+    if (!base) return { ok: false, text: '无法定位插件目录，下载中止' }
+    if (insideNodeModules(base)) return { ok: false, fallback: true, text: '当前插件由包管理器安装（node_modules 内），不能用就地覆盖' }
+    if (!rv || !rv.tarball) return { ok: false, fallback: true, text: 'npm 元数据里没有 tarball 地址' }
+    let entries
+    try {
+      const resp = await fetch(rv.tarball, { signal: AbortSignal.timeout(60000) })
+      if (!resp || !resp.ok) return { ok: false, fallback: true, text: 'npm 包下载失败（HTTP ' + (resp && resp.status) + '）' }
+      entries = gunzipUntar(Buffer.from(await resp.arrayBuffer()))
+    } catch (e) {
+      return { ok: false, fallback: true, text: 'npm 包下载/解压失败：' + ((e && e.message) || e) }
+    }
+    // npm 包内路径统一剥掉 "package/" 前缀
+    const files = new Map()
+    for (const it of entries) {
+      const rel = String(it.path || '').replace(/^package\//, '')
+      if (!rel || rel.endsWith('/')) continue
+      files.set(rel, it.buf)
+    }
+    const mfBuf = files.get('MANIFEST.json')
+    if (!mfBuf) return { ok: false, fallback: true, text: 'npm 包内没有 MANIFEST.json（该版本打包未包含清单）' }
+    let manifest
+    try { manifest = JSON.parse(mfBuf.toString('utf8')) } catch (e) { return { ok: false, fallback: true, text: 'npm 包内的 MANIFEST.json 无法解析' } }
+    const remoteVer = String((manifest && manifest.version) || rv.version || '')
+    if (!remoteVer || !manifest.files || typeof manifest.files !== 'object') return { ok: false, fallback: true, text: 'npm 包内的清单格式无效' }
+    const localPkg = readJsonFileNative(p(base, 'package.json'))
+    const localVer = (localPkg && localPkg.version) || '0.1.0'
+    if (compareVersions(remoteVer, localVer) <= 0) return { ok: true, text: '已是最新版本（v' + localVer + '），无需下载' }
+    // 适配门：包内自带 compat.json（npm 包里就有一份），比"拿不到表就放行"稳
+    try {
+      const cBuf = files.get('compat.json')
+      if (cBuf) {
+        const table = JSON.parse(cBuf.toString('utf8'))
+        const lp = localPairing()
+        // 本机 DSH 版本探测不到时（脚本/非插件环境）不做范围判定，兜底交给上层 updateEligibility
+        if (lp.dshVersion && !pairingLevel(table, remoteVer, lp.dshVersion, lp.policy)) {
+          const r = evaluatePairing(table, remoteVer, lp.dshVersion)
+          return { ok: false, text: '已中止：v' + remoteVer + ' 不在本机更新范围（' + r.label + '）\n' + lp.text + '\n要装的话：在设置页调整更新范围。' }
+        }
+      }
+    } catch (e) {}
+    // 逐文件校验后写暂存区（不改动正在运行的插件文件）
+    const root = pendingRoot()
+    const filesDir = p(root, 'files')
+    rmSyncSafe(root)
+    mkdirSync(filesDir, { recursive: true })
+    const staged = []
+    for (const rawRel of Object.keys(manifest.files)) {
+      const normRel = safeRel(base, rawRel)
+      if (!normRel) { rmSyncSafe(root); return { ok: false, text: '清单里出现非法路径（' + String(rawRel).slice(0, 80) + '），已中止，未改动插件' } }
+      const buf = files.get(normRel)
+      if (!buf) { rmSyncSafe(root); return { ok: false, text: 'npm 包内缺少文件：' + normRel + '，已清理暂存' } }
+      if (!hashMatches(buf, manifest.files[rawRel])) { rmSyncSafe(root); return { ok: false, text: '校验失败：' + normRel + '（哈希不匹配），已清理暂存' } }
+      const localAbs = p(base, normRel)
+      const localBytes = existsSync(localAbs) ? readFileSync(localAbs) : null
+      if (localBytes && hashMatches(localBytes, manifest.files[rawRel])) continue
+      const stagingAbs = p(filesDir, normRel)
+      mkdirSync(stagingAbs.slice(0, stagingAbs.lastIndexOf('/')), { recursive: true })
+      writeFileSync(stagingAbs, buf)
+      staged.push({ rel: normRel, hash: normHash(manifest.files[rawRel]) })
+    }
+    writeFileSync(pendingMetaPath(), JSON.stringify({ mode: 'manifest', version: remoteVer, from: localVer, at: nowIso(), source: 'npm', files: staged }, null, 2) + '\n', 'utf8')
+    if (!staged.length) return { ok: true, downloaded: true, pending: remoteVer, text: '远端 v' + remoteVer + ' 的文件与本地一致（仅版本号差异），已记录；重启 DSH 后同步版本号。' }
+    return { ok: true, downloaded: true, pending: remoteVer, source: 'npm', text: '已从 ' + (rv.sourceLabel || 'npm') + ' 下载 v' + remoteVer + '（' + staged.length + ' 个文件，含清单哈希校验）到暂存区，未改动当前插件。请重启 DSH，重启后由插件自检激活。' }
+  }
+  /**
+   * 交给 DSH 插件管理器升级（副本在 node_modules 里时唯一正确的做法）：
+   * 调 pluginManager.installBundle(包名) —— 内部是 pnpm add，已装过即升级，写 lock，失败自动回滚。
+   * 不做静默后台升级：只能由设置页按钮 / 命令入口显式触发。
+   */
+  async function updateViaManager() {
+    const kind = installKind()
+    if (kind !== 'node_modules') {
+      return { ok: false, text: '当前副本不是包管理器安装的（' + kind + '），请用"下载更新"走插件自己的覆盖流程' }
+    }
+    const mgr = deps && typeof deps.getPluginManager === 'function' ? deps.getPluginManager() : null
+    if (!mgr || typeof mgr.installBundle !== 'function') {
+      return { ok: false, text: 'DSH 插件管理服务（pluginManager）不可用，无法代升级。\n请改用：dsh plugin --profile <profile> add ' + NPM_PACKAGE + '@latest（或插件页重新安装同名包）' }
+    }
+    const localPkg = readJsonFileNative(p(pluginDir(), 'package.json'))
+    const spec = String((localPkg && localPkg.name) || NPM_PACKAGE)
+    let r
+    try {
+      r = await mgr.installBundle(spec, { enabled: true })
+    } catch (e) {
+      return { ok: false, text: '交给 DSH 升级失败：' + ((e && e.message) || e) + '\n可手动执行：dsh plugin --profile <profile> add ' + spec + '@latest' }
+    }
+    const out = (r && (r.packageResult && r.packageResult.output)) ? String(r.packageResult.output) : ''
+    const pending = (r && Array.isArray(r.pendingBuilds) && r.pendingBuilds.length) ? '\n有构建脚本待放行：' + r.pendingBuilds.join('、') + '（在插件页确认后再升级一次）' : ''
+    const restart = (r && (r.stage === 'restart-required' || r.restartRequired)) ? '\n已升级到最新版：重启 DSH 生效。' : '\n升级已提交：按提示重启 DSH 生效。'
+    return { ok: true, via: 'pluginManager', bundle: (r && r.bundle) || spec, text: 'DSH 插件管理器已执行升级（pnpm add ' + spec + '）。' + restart + pending + (out ? '\n' + out.trim().slice(0, 800) : '') }
   }
   // 启动自检激活（重启后执行）：暂存完整 → 备份旧文件并原子替换；git 工作副本则 ff-only 合并。
   async function activatePendingUpdate() {
@@ -507,6 +737,7 @@ export function createUpdate(core, deps) {
       return { ok: true, pending: m ? m.version : '', text: m ? ('已下载 v' + m.version + '，重启 DSH 后由插件自检激活') : '没有待激活的更新' }
     }
     if (action === 'apply' || action === 'download') return applyUpdate()
+    if (action === 'manager') return updateViaManager()
     return checkUpdate()
   }
   // 自动更新检查：结果缓存到 state.lastUpdateCheck（设置页/命令可读，避免频繁 fetch）
@@ -542,5 +773,7 @@ export function createUpdate(core, deps) {
     applyUpdate, downloadUpdateFromManifest, cleanupUpdateCache, rmSyncSafe, rmRecursiveSafe,
     memCmdUpdate, autoUpdateCheck, startAutoUpdateCheck, localPairing, updateEligibility, hashMatches,
     activatePendingUpdate, readPending, pendingRoot,
+    // v0.6.1：npm 优先的更新链路（三源探测 / 压缩包下载 / 交给 DSH 插件管理器）
+    remoteVersions, downloadUpdateFromNpm, updateViaManager, installKind,
   }
 }
