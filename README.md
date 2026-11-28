@@ -12,7 +12,7 @@
 |---|---|
 | **GitHub 仓库**（推荐） | `dsh plugin --profile <profile> add github:li3-feng2-jie2/dsh-motion-memory` |
 | **本地目录** | `dsh plugin --profile <profile> add "D:\path\to\dsh-motion-memory"`（绝对路径，适用于 clone 下来自行查看/改动） |
-| **包名（npm）** | `dsh plugin --profile <profile> add dsh-motion-memory` —— ⚠ **尚未发布到 npm，当前不可用**，等发布后再走这条 |
+| **包名（npm）** | `dsh plugin --profile <profile> add dsh-motion-memory` 或 `npm i dsh-motion-memory`（v0.6.0 起已发布到 npm） |
 
 安装后**重启 DSH**；升级用 `dsh plugin --profile <profile> update dsh-motion-memory`（或在插件页里操作）。装好后设置页会出现「运动记忆」「用户画像」「会话压缩」，对话页出现「记忆」面板，模型侧出现 `memory` / `memory_query` / `memory_add` / `memory_turn_mark` / `memory_compress_commit` 五个工具。
 

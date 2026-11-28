@@ -3,7 +3,7 @@
     "files": {
         "COMPAT.md": "sha256:d3327c6c6c229a7a9df24b78c074c65b9009b505b3167474a96cc78ccbabbc2a",
         "LICENSE": "sha256:d31b7024c5dd054a289d0a7d8bf7c2ae2d6374f38b1c656ace03f864766f9061",
-        "README.md": "sha256:d4f5aa475d2362dca052d86405056d2b4e957687af23586ced090bc803fdc619",
+        "README.md": "sha256:8b6463217d7f90bc67ad5886cfbdc95c58b028258297b8941543665c24ce57ee",
         "SETTINGS.md": "sha256:9a37fd1143bcdf562d1d9a1231f2557d21f49e646d710d27f518d0fdd3348f47",
         "compat.json": "sha256:35e125304cd6267d0077005b5ab02ab09980659fec28f12ac845c40cefb28ec8",
         "cordis.patch.yml": "sha256:7a2aa8ed19eddb6b9b5f42f70d6393c3c6ce4cc5059b59d6bf78826115caf3ac",
