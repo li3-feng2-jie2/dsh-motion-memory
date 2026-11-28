@@ -1,0 +1,4 @@
+# 本目录文件是混合换行（部分 CRLF、部分 LF），而 MANIFEST.json 用 sha256 校验每个文件的字节。
+# 系统级 core.autocrlf=true 会在 checkout 时把 LF 写成 CRLF，导致校验全盘失配。
+# 所以这里对所有文件禁用换行转换，保证「工作区字节 == 入库字节 == 检出字节」。
+* -text
