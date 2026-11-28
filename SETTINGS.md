@@ -267,3 +267,7 @@
 `updatePolicy` 门在两处生效：GitHub 源在**检查阶段**用远端 `compat.json` 判定；npm 源在**下载阶段**用包内 `compat.json` 判定。npm 源连适配表都拿不到时标注「未复核适配表」，仅按版本号提示。
 
 > 自 **v0.6.1** 起 npm 包内随包携带 `MANIFEST.json`（`files` 字段已列入）—— 「只有 npm 可达」的环境也能拿到带逐文件哈希校验的更新；若某次打包漏了它，代码会自动降级到 GitHub 清单，不会卡死。
+
+**本机 DSH 版本从哪来**（决定「可更新至」算不算得出来）：`DSH_VERSION` 环境变量 → 插件目录逐级上溯的 `node_modules/@deepseek-ai/dsh` → 源码树根 `package.json` → 桌面版 `app.asar` → `<home>/dsh-runtimes/*/runtime.json` 的 `desktopVersion` → `<home>/profiles/<profile>/node_modules` → `<home>/profiles/node_modules`。
+
+最后两级是旧安装形态的兜底，其中 `<home>/profiles/node_modules` 是多个 profile 共用的老树，版本可能极旧（本机实测残留 0.1.2-alpha.1，而桌面实为 0.2.1-rc.5）—— 上溯时**主动跳过**它，改由 `runtime.json` 判定，否则适配门会一直显示「不在适配表」、更新目标算不出来。自 v0.6.2 起生效。

@@ -1,11 +1,11 @@
 {
-    "version": "0.6.1",
+    "version": "0.6.2",
     "files": {
         "COMPAT.md": "sha256:d3327c6c6c229a7a9df24b78c074c65b9009b505b3167474a96cc78ccbabbc2a",
         "LICENSE": "sha256:d31b7024c5dd054a289d0a7d8bf7c2ae2d6374f38b1c656ace03f864766f9061",
-        "README.md": "sha256:3e16cadbd87c1308bbf77b2aa8ae9d70845f52e565aba325a55c806d16aecfc0",
-        "SETTINGS.md": "sha256:068a6949f1e6d87bf70b4a67955f22c1172fa08778bf9164c9090af92ab03273",
-        "compat.json": "sha256:9b79bd8fafca758a378140b1f23177c94136b67056567792ba206b35f077147b",
+        "README.md": "sha256:6d1f7ba2bd655b3525e5c571827268e26b86573e90259e9502f8a8af7abf5459",
+        "SETTINGS.md": "sha256:2fe41c7d6bac8d2b155398e1fb202da70621cab2f2524c16d4cd868a6f1f3484",
+        "compat.json": "sha256:7a551178a629d08a1b474e8bdf49f9aa265f7e2fa80a985d439df19e1a3d1aae",
         "cordis.patch.yml": "sha256:7a2aa8ed19eddb6b9b5f42f70d6393c3c6ce4cc5059b59d6bf78826115caf3ac",
         "locale/en.json": "sha256:dc2c3f248b0964496e1b619f64cf3ab949029643ddf3e8355ede1b6ae3bffa92",
         "locale/zh.json": "sha256:3ad35513f4a801f517f8123e14d9a41145a6dbcea58464255efa1eddbbe0deba",
@@ -27,7 +27,7 @@
         "motion-memory-modules/active.mjs": "sha256:789e8a4d65ce1798a10e009135ac3cfac27f286fe68b8bbad67ce59deff44bed",
         "motion-memory-modules/admin.mjs": "sha256:9570e5b9dfea2e6f00efa39439672eda737b204de89d3174b06f7c41815695b7",
         "motion-memory-modules/chunker.mjs": "sha256:e834518cd8590da71a4c078e0b119bc51955469a2b65a11212abac4f846f4104",
-        "motion-memory-modules/compat.mjs": "sha256:9bebc01df587b31759712a66e0498bd1634267cd1467041ed5053355729f1123",
+        "motion-memory-modules/compat.mjs": "sha256:807dff549ccb34d44e16c59f588311b5f35a6b7152aa233a757e6ace2ed223f3",
         "motion-memory-modules/compress-backend.mjs": "sha256:d1b0297422849214e18ee27fbcf8c97c1b174dd3493a301f08a1a83ad3dc55eb",
         "motion-memory-modules/compress-model.mjs": "sha256:c9fde4a2d555b87a6610e6251c5cf0585ef845a7f9b2ed05248fe5611bafe1bb",
         "motion-memory-modules/compress-plan.mjs": "sha256:5dc6d349dd61a16a3e937c349c3dbe448953fdaa71b5ac6156f2302c5fbb4839",
@@ -49,7 +49,7 @@
         "motion-memory-modules/turn-digest.mjs": "sha256:efb94f76b0f8d9583899a13af0cfebacc40098eb54c88995388b96bb1b1bcaa7",
         "motion-memory-modules/turn-marks.mjs": "sha256:487ae2369b9f2c8110653028f6c53134e8625517bc2c7c88b32370531d6d1494",
         "motion-memory-modules/turn-usage.mjs": "sha256:3c4b40c98d3161a145b0687a085d3f4b297e8df061b420c7182655ec4faab1d2",
-        "motion-memory-modules/update.mjs": "sha256:d82fefa68748097ede68b66581f33fdde404e15d521c20756a024f4c03fcdaf8",
+        "motion-memory-modules/update.mjs": "sha256:8c019514dd27901711919da513f809709b64377260cff52a16a5ae2642c638e4",
         "motion-memory-modules/usage-attrib.mjs": "sha256:c671613f660e86df901e59886a46b977ffbd1b2b34cbffaca9de748564dfc2bd",
         "motion-memory-modules/write.mjs": "sha256:4fa0d7e8d9bdfb9b9ba4e1725b26a38e6d4edd43e33f00888a069e74864895d0",
         "motion-memory.js": "sha256:398ef3d0db964041a0894a1a1b57684b9d505f7b501f79d4520ff050f1b4da39"

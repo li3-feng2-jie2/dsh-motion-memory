@@ -198,6 +198,9 @@ export function createUpdate(core, deps) {
     return {
       plugin, dsh: dsh.version, dshVersion: dsh.version, dshSource: dsh.source || '', status: r.status, label: r.label,
       probe: ps || null,
+      // 原始探测结果（{checks:[...]}），供更新门复用：只有它能表达「接口在位 ⇒ 可运行」，
+      // probe 字段是给人看的摘要（failed/warned/text），喂给 pairingLevel 无效。
+      probeRaw: probe,
       policy, policyLabel: policyLabel(policy),
       latestStable: target ? target.version : '', target,
       text: lines.join('\n'),
@@ -302,7 +305,7 @@ export function createUpdate(core, deps) {
       // 版本号取仓库 @{u}（最具权威）；仓库读不到时退回三源的结果
       const remoteVer = (await remoteVersionOf(dir)) || (rv.ok ? rv.version : '')
       const remoteTable = (behindN > 0 || remoteVer) ? await remoteCompatTable(dir) : null
-      const level = remoteVer ? pairingLevel(remoteTable || loadCompatTable(pluginDir()), remoteVer, lp.dshVersion, lp.policy) : ''
+      const level = remoteVer ? pairingLevel(remoteTable || loadCompatTable(pluginDir()), remoteVer, lp.dshVersion, lp.policy, lp.probeRaw) : ''
       const newer = !!remoteVer && cmpVer(remoteVer, lp.plugin) > 0
       const canUpdate = newer && !!level
       return {
@@ -329,7 +332,7 @@ export function createUpdate(core, deps) {
     // 更新范围门：远端最新版本必须落在本机 DSH 允许的范围内（否则不提示更新——更新会把人拖到不配对的版本）
     // 适配表只有 GitHub 那张能给：npm 源命中而 GitHub 不可达时拿不到表 → 按版本号放行，但文案里明确标注「未复核」
     const remoteTable = cmp > 0 ? await remoteCompatTable('') : null
-    const level = cmp > 0 ? pairingLevel(remoteTable || loadCompatTable(pluginDir()), remoteVer, lp.dshVersion, lp.policy) : ''
+    const level = cmp > 0 ? pairingLevel(remoteTable || loadCompatTable(pluginDir()), remoteVer, lp.dshVersion, lp.policy, lp.probeRaw) : ''
     const unchecked = cmp > 0 && !remoteTable
     const canUpdate = cmp > 0 && (!!level || unchecked)
     // 版本不一致且在范围内 → 再拉 MANIFEST 做结构/哈希对比，检查阶段就给出差异清单
@@ -408,7 +411,7 @@ export function createUpdate(core, deps) {
       if (!remoteVer) return { ok: false, updateBlocked: true, text: '更新已阻止：拿不到远端版本号' }
             if (cmpVer(remoteVer, lp.plugin) <= 0) return { ok: true, noop: true, pairing: lp, text: '已是最新（v' + lp.plugin + '）' }
       if (!remoteTable && !unchecked) return { ok: false, updateBlocked: true, text: '更新已阻止：拿不到远端适配表，按 fail-closed 不更新\n' + lp.text }
-    const level = remoteTable ? pairingLevel(remoteTable, remoteVer, lp.dshVersion, lp.policy) : ''
+    const level = remoteTable ? pairingLevel(remoteTable, remoteVer, lp.dshVersion, lp.policy, lp.probeRaw) : ''
     if (remoteTable && !level) {
       const r = evaluatePairing(remoteTable, remoteVer, lp.dshVersion)
       return {
@@ -581,7 +584,7 @@ export function createUpdate(core, deps) {
         const table = JSON.parse(cBuf.toString('utf8'))
         const lp = localPairing()
         // 本机 DSH 版本探测不到时（脚本/非插件环境）不做范围判定，兜底交给上层 updateEligibility
-        if (lp.dshVersion && !pairingLevel(table, remoteVer, lp.dshVersion, lp.policy)) {
+        if (lp.dshVersion && !pairingLevel(table, remoteVer, lp.dshVersion, lp.policy, lp.probeRaw)) {
           const r = evaluatePairing(table, remoteVer, lp.dshVersion)
           return { ok: false, text: '已中止：v' + remoteVer + ' 不在本机更新范围（' + r.label + '）\n' + lp.text + '\n要装的话：在设置页调整更新范围。' }
         }

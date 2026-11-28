@@ -12,7 +12,7 @@
  * 本机 DSH 版本从磁盘探测（装好的 dsh 包 / 源码树），可用环境变量 DSH_VERSION 覆盖。
  */
 
-import { existsSync, readFileSync, openSync, readSync, closeSync } from 'node:fs'
+import { existsSync, readFileSync, openSync, readSync, closeSync, readdirSync } from 'node:fs'
 
 // ── 版本号工具 ──────────────────────────────────────────────────────────
 export function normVer(v) {
@@ -272,7 +272,17 @@ export function levelLabel(level) {
 // 某版本在策略下可不可作为更新目标 → '' | 'exact' | 'epoch' | 'family'
 export function pairingLevel(table, pluginVersion, dshVersion, policy, probe) {
   const pol = normPolicy(policy)
-  const r = evaluatePairing(table, pluginVersion, dshVersion, probe)
+  // 接口自检只证明「本机这些接口在位」，不能替**远端**版本担保它需要的接口也在位。
+  // 所以仅当远端版本的 iface 与本机 DSH 的 iface 相同（或远端/本机任一方没标 iface）时，
+  // 才把自检结论当证据；明确跨世代一律回到纯版本判定（fail-closed），避免把插件树拉挂。
+  let p = probe
+  if (p) {
+    const e = findEntry(table, pluginVersion)
+    const itsIface = e && e.iface ? String(e.iface) : ''
+    const myIface = ifaceOf(table, dshVersion)
+    if (itsIface && myIface && itsIface !== myIface) p = null
+  }
+  const r = evaluatePairing(table, pluginVersion, dshVersion, p)
   // 'tested'（接口自检全通过）与 'epoch'（同接口世代）都归入 epoch 级放宽：
   // 证据强度不同，但对「能不能装」的结论一致——不要求版本号精确命中 stable。
   const level = r.status === 'stable' ? 'exact'
@@ -310,6 +320,28 @@ function parentDirs(start) {
     cur = cur.slice(0, idx)
   }
   return out
+}
+// 桌面版运行时的权威版本线索：<home>/dsh-runtimes/<id>/runtime.json 的 desktopVersion。
+// 桌面版把 DSH 核心压在 app.asar 里，磁盘上常常找不到 @deepseek-ai/dsh 的 package.json；
+// 而 home 下可能残留旧安装形态的 profiles/node_modules（版本很老，如 0.1.2-alpha.1），
+// 它会把「本机版本」冒充成几年前的版本 —— 后果是适配判定落到「不在适配表」、
+// 更新目标算不出来（实测 2026-11-28：桌面实为 0.2.1-rc.5，旧树报 0.1.2-alpha.1）。
+function detectFromRuntimeJson(home) {
+  if (!home) return null
+  const root = home + '/dsh-runtimes'
+  let names = []
+  try {
+    names = readdirSync(root, { withFileTypes: true }).filter((d) => d && d.isDirectory()).map((d) => d.name)
+  } catch (e) { return null }
+  let best = null
+  for (const n of names) {
+    const f = root + '/' + n + '/runtime.json'
+    const j = readJsonIfExists(f)
+    const v = j ? normVer(j.desktopVersion) : ''
+    if (!v) continue
+    if (!best || cmpVer(v, best.version) > 0) best = { version: v, path: f, source: 'desktop runtime.json (' + n + ')' }
+  }
+  return best
 }
 export function detectDshVersion(opts) {
   const o = opts || {}
@@ -351,8 +383,13 @@ export function detectDshVersion(opts) {
     return { version: normVer(o2.version), path: file, source }
   }
   // ① 运行时线索：先找上溯路上的 node_modules/@deepseek-ai/dsh，再找源码树根 package.json
+  // <home>/profiles/node_modules 是旧安装形态的共享树（多个 profile 共用一份），版本往往极老；
+  // 插件正好装在 <home>/profiles/<profile>/plugins 下，上溯时必然先撞上它，所以这里跳过，
+  // 交给后面的 runtime.json / home 兜底去判定，避免「本机版本」被陈旧树冒充。
+  const legacyShared = home ? home + '/profiles' : ''
   for (const s of runtimeStarts) {
     for (const d of parentDirs(s)) {
+      if (legacyShared && d === legacyShared) continue
       const hit = accept(d + '/node_modules/@deepseek-ai/dsh/package.json', 'node_modules @ ' + d, false)
       if (hit) return hit
     }
@@ -366,6 +403,10 @@ export function detectDshVersion(opts) {
   // ③ 桌面版专用：DSH 核心在 app.asar 里，磁盘探测（node_modules / 源码树）全部落空
   const desk = detectFromAsar()
   if (desk) return desk
+  // ③.5 桌面版运行时清单：<home>/dsh-runtimes/*/runtime.json 的 desktopVersion。
+  // 比 home 下的旧 node_modules 可信得多——那棵树可能是几年前的安装残留。
+  const run = detectFromRuntimeJson(home)
+  if (run) return run
   // ② home 兜底（旧安装形态：profile 级优先于 profiles 级）
   if (home) {
     const p1 = accept(home + '/profiles/' + profile + '/node_modules/@deepseek-ai/dsh/package.json', 'profile node_modules', false)
