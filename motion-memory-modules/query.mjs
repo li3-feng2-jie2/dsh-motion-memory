@@ -13,6 +13,9 @@
 import { histEntry, sanitizeFile } from './memory-objects.mjs'
 import { pad } from './time-utils.mjs'
 import { opLabel, deltaSummary } from './text-utils.mjs'
+// 轮次标记域（第一批）：openTurn 的 `@` 当前会话简写
+import { expandAtSession, expandSubRef } from './turn-marks.mjs'
+import { withDefaultView } from './turn-digest.mjs'
 
 export function createQuery(core, deps) {
   const {
@@ -25,9 +28,9 @@ export function createQuery(core, deps) {
   } = core
   const {
     resolveModelConfig, expandLinks, readTurnUserTextRetry, readAgentActive,
-    activeIndexPath, touchActive, logQuery, recentQueries, readTurnRef,
-    recordModelText, searchAllMemories, semanticHits,
-  } = deps || {}
+    activeIndexPath, touchActive, logQuery, recentQueries, readTurnRef, readSubagentMap,
+      recordModelText, searchAllMemories, semanticHits, appendTurnUsage,
+    } = deps || {}
 
   async function memCmdQuery(args, meta) {
   async function deepQueryEnhance(meta, baseText, titles) {
@@ -129,13 +132,45 @@ export function createQuery(core, deps) {
     }
     // ① 轮次定位阅读（openTurn）：支持单轮/多轮/多会话与轻量视图（:user / :last / :tailN）
     if (args.openTurn) {
-      const ref = String(args.openTurn)
-      const text = await readTurnRef(ref, 32768)
+      const rawRef = String(args.openTurn)
+      // `@` 开头的会话段 = 当前会话简写（@12:last → <当前sid>@12:last）
+      const atShort = /(^|[;\n])[ \t]*@/.test(rawRef)
+      const curSid = (meta && meta.session) || ''
+      if (atShort && !curSid) return { ok: false, text: '当前会话不可用' }
+      let ref = atShort ? expandAtSession(rawRef, curSid) : rawRef
+      // `S1@5:last` / `sub:S1@5`：子代理编号 → childId（编号见压缩产物的子代理名录）。
+      // 子代理会话在 sessions 下的目录名就是裸 childId，替换后 readTurnRef 直接读它自己的轮次。
+      if (/(^|[;\n])[ \t]*(?:sub:)?S\d+@/i.test(ref)) {
+        try {
+          const subMap = readSubagentMap ? await readSubagentMap(curSid) : null
+          if (subMap && Object.keys(subMap).length) ref = expandSubRef(ref, subMap)
+        } catch (e) {}
+      }
+      // v0.5.5：默认视图 = 用户 + 末尾步（与 `:last` 同一档），不再把整轮回答全倒出来；
+      // 想读原文必须显式写 `:full` / `:stepN` / `:tailN`。这一层改写只影响 openTurn。
+      const effRef = withDefaultView(ref, 'last')
+      const keysRaw = Array.isArray(args.keys) ? args.keys.join(',') : String(args.keys || '')
+      // `only` / `只看概况`：只要概况，不要原文——省掉一次 readTurnRef（最多 32768 字符）
+      const onlyMode = /(^|[\s,;，；])(only|只看概况)(?=$|[\s,;，；])/i.test(keysRaw)
+      // 概况只在「摘要型视图」（全部会话段都是 :last）里自动出现；
+      // 落到原文的视图（:full / :stepN / :tailN / :user）不追加，避免信息爆炸。
+      const forceStats = String(effRef).split(/[;\n]+/).map(s => s.trim()).filter(Boolean)
+        .every(s => /:(last|末步|末)$/i.test(s))
+      const text = onlyMode ? '' : await readTurnRef(effRef, 32768)
       await logQuery(meta.session, ref, null)
       // 轻量视图与多值查询自带【会话｜轮次｜视图】表头，不再包旧的一层
-      const digest = /:\s*(user|users|用户|last|末步|末|full|all|全)\s*$/i.test(ref)
-        || /[;,\n]/.test(ref) || /@\d+\s*[-~～]\s*\d+/.test(ref)
-      return { ok: true, text: digest ? text : '【对话轮次 ' + ref + '】\n' + text, data: { ref, digest } }
+        const digest = /:\s*(user|users|用户|last|末步|末|full|all|全)\s*$/i.test(effRef)
+          || /[;,\n]/.test(effRef) || /@\d+\s*[-~～]\s*\d+/.test(effRef)
+        // 轮次概况（v0.5.5）：默认视图自动附带；带 keys 时再叠加插件解读与内置明细。
+        // 失败/超时都不影响轮次内容本身（appendTurnUsage 内部已兜底并返回空串）。
+        let usage = ''
+        if (typeof appendTurnUsage === 'function') {
+          try { usage = (await appendTurnUsage(effRef, args.keys, { forceStats })) || '' } catch (e) { usage = '' }
+        }
+        const body = onlyMode
+          ? (usage || '【本轮概况】\n  ·（本轮没有可总结的工具使用记录）')
+          : (digest ? text : '【对话轮次 ' + ref + '】\n' + text) + (usage ? '\n' + usage : '')
+        return { ok: true, text: body, data: { ref, digest, only: onlyMode, usage: !!usage } }
     }
     // ② 打开指定标题阅读（关联展开 + 历史记录）
     if (args.open) {

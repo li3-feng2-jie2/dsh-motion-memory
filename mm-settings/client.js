@@ -849,12 +849,12 @@ window.__ModuleLoader__.load({
             value: (cfg.updatePolicy === 'exact' || cfg.updatePolicy === 'family') ? cfg.updatePolicy : 'epoch',
             onChange: function (e) { set('updatePolicy', e.target.value) },
           },
-            React.createElement('option', { value: 'exact' }, '只认精确配对'),
-            React.createElement('option', { value: 'epoch' }, '精确配对 + 同接口世代（默认）'),
-            React.createElement('option', { value: 'family' }, '再放宽到同子版本族'),
+            React.createElement('option', { value: 'exact' }, '只认已复核版本（最严）'),
+            React.createElement('option', { value: 'epoch' }, '已复核 + 接口自检 / 同世代（默认）'),
+            React.createElement('option', { value: 'family' }, '再加同子版本族（最宽）'),
           ),
         ),
-              React.createElement('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)', margin: '0 0 10px 0', lineHeight: 1.5 } }, '只把「适配本机 DSH」的版本当作可更新目标。放宽依据 compat.json 的 iface（接口世代）——登记了同世代才放行。'),
+              React.createElement('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)', margin: '0 0 10px 0', lineHeight: 1.5 } }, '只把「本机能跑」的版本当作可更新目标：默认按接口自检 / 接口世代判定，不看版本号是否精确命中；登记了同世代就放行。'),
               React.createElement('div', { style: msgStyle }, (updateInfo && updateInfo.text) ? withLinks(updateInfo.text) : '点击"检查更新"查看有无新版本'),
         React.createElement('div', { style: { display: 'flex', gap: 8, marginTop: 6, alignItems: 'center', flexWrap: 'wrap' } },
           Button({ disabled: busy || updateBusy, onClick: function () {
@@ -1155,6 +1155,9 @@ var mmEmpty = { color: 'var(--dsw-alias-label-secondary)', padding: 12, fontSize
     try { window.scrollTo(0, 0) } catch (e) {}  // 兜底外层页面滚动（DSH 布局可能由外层容器滚动）
   }
   var turns = React.useState(null)
+  var turnsRec = React.useState([])
+  var turnsRecV = turnsRec[0]
+  var setTurnsRec = turnsRec[1]
   var turnsV = turns[0]
   var setTurns = turns[1]
   // 轮次总结：当前/聚焦会话的轮次一次加载（原"全部会话"分页状态已随该视图移除）
@@ -1562,6 +1565,7 @@ var mmEmpty = { color: 'var(--dsw-alias-label-secondary)', padding: 12, fontSize
         if (mySeq !== reqSeqRef.current) return
         setTurns((r && r.items) || [])
         setTurnRange((r && r.turnRange) || null); setTrackMetaMap((r && r.trackMetaMap) || {})
+        setTurnsRec((r && r.compressRecords) || [])
       })
     }
     // 会话记忆页：列表态加载会话列表；进入某会话（focusSidV 非空）时加载该会话轮次
@@ -2024,11 +2028,42 @@ var mmEmpty = { color: 'var(--dsw-alias-label-secondary)', padding: 12, fontSize
     for (var gi = 0; gi < missingGaps.length; gi++) {
       allRows.push({ kind: 'gap', turn: missingGaps[gi].start, g: missingGaps[gi] })
     }
+    // 压缩记录：作为独立行参与排序（按覆盖到的最后一轮落位），一眼看出「哪次压缩盖了哪些轮」
+    function renderCompressRow(rc) {
+      var key = '__cmp_' + (rc.id || rc.at || '')
+      var open = !!expandedV[key]
+      var f = function (n) { return String(Number(n) || 0).replace(/\B(?=(\d{3})+(?!\d))/g, ',') }
+      var head = '压缩 #' + (rc.compCount || '?') + ' · ' + String(rc.at || '').slice(0, 16).replace('T', ' ')
+        + (rc.turnSpan ? ' · 轮次 ' + rc.turnSpan : '')
+        + ' · ' + f(rc.rawTokens) + ' → ' + f(rc.renderedTokens) + ' tok'
+        + (rc.droppedCount ? ' · 丢弃 ' + rc.droppedCount + ' 轮' : '')
+      return React.createElement('div', { key: key, style: Object.assign({}, mmItem, { background: 'var(--dsw-alias-bg-layer-1)' }) },
+        React.createElement('div', { style: Object.assign({}, mmItemMeta, { flexShrink: 0 }) }, '压缩留下'),
+        React.createElement('div', { style: { flex: 1, minWidth: 220, cursor: 'pointer' }, onClick: function () { toggleExpanded(key) } },
+          React.createElement('div', { style: { fontSize: 12 } }, head),
+          open
+            ? React.createElement('div', { style: { marginTop: 6, fontSize: 11, color: 'var(--dsw-alias-label-secondary)', whiteSpace: 'pre-wrap', lineHeight: 1.7 } },
+              '模式 ' + (rc.mode || '—') + ' · 动作 ' + (rc.action || '—') + ' · 预算 ' + f(rc.budget) + ' tok\n'
+                + '轮次分布：全文 ' + (rc.fullCount || 0) + ' / 用户话 ' + (rc.userOnlyCount || 0)
+                + ' / 骨架 ' + (rc.skeletonCount || 0) + ' / 丢弃 ' + (rc.droppedCount || 0)
+                + (rc.subagentCount ? '\n子代理：' + rc.subagentCount + ' 个' : '')
+                + (rc.via ? '\n来自：' + rc.via : '')
+                + (rc.preview ? '\n\n【产物预览】\n' + rc.preview : ''))
+            : null,
+        ),
+      )
+    }
+    var recs = Array.isArray(turnsRecV) ? turnsRecV : []
+    for (var rci = 0; rci < recs.length; rci++) {
+      var rcItem = recs[rci] || {}
+      allRows.push({ kind: 'compress', turn: Number(rcItem.turnTo) || 0, rc: rcItem })
+    }
     allRows.sort(function (a, b) { return b.turn - a.turn })
     var rowEls = []
     for (var di = 0; di < allRows.length; di++) {
       var d = allRows[di]
       if (d.kind === 'gap') rowEls.push(renderGapRow(d.g))
+      else if (d.kind === 'compress') rowEls.push(renderCompressRow(d.rc))
       else rowEls.push(renderTurnItem(d.it))
     }
     return [scopeBar].concat(rowEls)

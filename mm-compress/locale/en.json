@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Motion Memory · Context Compression",
+    "description": "Compression settings: master switch/backend, trigger, budget, model profiles, hints, turn marks, fallback and diagnostics placeholders."
+  }
+}

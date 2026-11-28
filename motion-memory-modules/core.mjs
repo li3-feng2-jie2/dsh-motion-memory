@@ -792,6 +792,10 @@ export function createCore(ctx) {
       // 用户画像/用户要求注入（批次 B，默认开）：全局用户级文件随首轮总览注入，
       // 让不同智能体快速了解用户习惯/要求；关 = 不注入（仍可 memory_add 读写与页面编辑）
       injectUserProfile: true,
+      // 每轮注入轮次号（P0 上下文版，默认开）：每个新轮次第一步给模型一行「运动记忆·轮次 #N」，
+      // 让 memory_turn_mark(turns="N") 有可指称的编号。DSH 原生上下文不带轮次号；
+      // 不注入的话模型无法指定「哪一轮该丢」。关掉不影响压缩产物里的轮次标记（compress.turnMarks 是另一套）。
+      injectTurnMark: true,
       injectUserReqs: true,
       // 记忆管理员（阶段1+）：指定模型后启用，空 = 全部关闭
       admin: {
@@ -831,6 +835,45 @@ export function createCore(ctx) {
         weight: 0.5,         // 语义分在融合排序中的权重（0-1）
         indexEvents: false,  // 事件记忆是否索引（默认不索引控制体积）
       },
+      // 会话压缩（设置页「会话压缩」写的就是这一段）。必须在这里给默认值：
+      // 否则「UI 补默认 → 显示已启用」与「运行时读到 undefined → 视为未启用」两边不一致。
+      // 与 mm-compress/index.js 的 COMPRESS_DEFAULTS 逐字同步（改动要两边一起改）。
+      compress: {
+        enabled: true,
+        backend: 'native',
+        autoTrigger: '0.8',
+        manualCommand: true,
+        budget: 15000,
+        hintTokens: 1200,
+        turnMarks: true,
+        turnMarksTime: false,
+        onLimit: 'ask',
+        mode: 'dynamic',
+        retainTokens: 0,
+        fullCap: 5,
+        window: 0,
+        subagentTokens: 150,
+        subPoolTokens: 1500,
+        includeSubagents: true,
+        subagentSkipDone: false,
+        allowModelCompress: false,
+      },
+          // 轮次工具使用情况（v0.5.4）：模型查轮次时，按适配插件注册的「功能 key」
+          // 追加一段「本轮工具使用情况」——由插件自己把调用重新解读成一句人话。
+          // 不传 keys 时只出内置默认行（本轮调了几次什么工具），不调任何插件。
+          toolUsage: {
+            enabled: true,
+            baseMs: 300,            // 单项固定开销：handler 起一次就是这么多，与命中条数无关
+            expectedMs: 20,         // 每多一条命中的增量（旧值 300ms 是「一次完整处理」的量级，实测会放大到 130s）
+            totalBudgetMs: 5000,    // 查询级总预算：到点先出已完成的，其余标未完成
+            perKeyChars: 400,       // 单个功能输出上限（字）
+            totalChars: 1200,       // 整段输出上限（字）
+            nativeTools: [],        // 原生工具表；留空用 usage-attrib 内置默认（Linux 等环境可覆盖）
+          },
+          // 模型档案（设置页「④ 模型档案」）：首行 default 负责全部未匹配模型
+          profiles: [{ id: 'default', type: '默认配置', models: [] }],
+      // 设置页「不再询问」记忆（确认浮层勾选后写入）
+      confirmPrefs: {},
     }
   }
   function cfg() { return state.config || defaultConfig(baseWs()) }

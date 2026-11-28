@@ -1,0 +1,19 @@
+{
+  "name": "mm-compress",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "index.js",
+  "description": "运动记忆·会话压缩设置页（Host 提供 /mmcompress channel，Client 注册设置分区；仅配置读写）",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web"
+    }
+  }
+}

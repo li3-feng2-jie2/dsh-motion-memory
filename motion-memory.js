@@ -108,7 +108,19 @@ import { histEntry, turnRefOfMeta, newKeywordObj, sanitizeFile, eventFileName } 
 // 事件文本提取模块（拆分，A 档）：内容块文本化、token 用量、step 文本、超长省略（纯函数）
 import { textOfContent, usageOf, stepTextOf, trimTextMiddle } from './motion-memory-modules/event-text.mjs'
 // 轮次轻量读取模块（v0.5.3）：多轮/多会话轻量定位（只看用户 / 用户+末步 / 末尾N步），一次扫描建索引
-import { parseTurnSpec, buildTurnIndex, formatTurnSpec } from './motion-memory-modules/turn-digest.mjs'
+import { parseTurnSpec, buildTurnIndex, formatTurnSpec, expandTurns, clockOf, withDefaultView } from './motion-memory-modules/turn-digest.mjs'
+// 轮次工具使用情况模块（v0.5.4）：适配插件注册「功能 key」，查轮次时把本轮工具调用重新解读成一段人话
+import { createTurnUsage } from './motion-memory-modules/turn-usage.mjs'
+import { classify, formatGroups, formatDetail, formatQueryLine, buildRegistryIndex } from './motion-memory-modules/usage-attrib.mjs'
+// 轮次标记域（第一批）：@ 当前会话简写 + memory_turn_mark 意图标记/倒查（intent-only，不接压缩）
+import { bindTurnMarkDeps, memCmdTurnMark, readTurnMarks } from './motion-memory-modules/turn-marks.mjs'
+// 压缩前的模型预选（fold / keep / precis）：纯函数，模型调用留在本文件
+import { selectCandidateTurns, buildSelectPrompt, parseSelectReply, mergeSelectMarks } from './motion-memory-modules/compress-model.mjs'
+// 会话压缩计算层（第二批）：轮次摘录/预算分配/append-recompact 决策/尾锚定选区（纯函数，零副作用）
+// 第三批：computePlan（dryRun 与真写入共用同一链路）+ renderText/measureRender（检查点正文渲染）
+import { runDryRun, computePlan, measureRender, compressNoticeLines } from './motion-memory-modules/compress-plan.mjs'
+// 压缩后端补丁（第三批）：给引擎实例装 compactRegion + summarize（依赖注入，便于单测）
+import { installDigestBackend, surfaceNodesOf, findCompactionEngine, agentSidOf, compactWithFallback } from './motion-memory-modules/compress-backend.mjs'
 // 记忆文件对象管理模块（拆分，B 档）：MemFiles 工厂（7 类记忆文件 load/save/migrate，依赖注入）
 import { createMemFiles } from './motion-memory-modules/mem-files.mjs'
 // 会话日志状态化读取模块（拆分，B 档）：帧级增量读取/事件读取/标题读取工厂（依赖注入）
@@ -169,6 +181,13 @@ export function apply(ctx) {
   } = createSessionLogReader({ p, state, ctx })
   // 注入 session-log 的限帧读取（sessionPresetOfAsync 兜底用）
   setReaderFirstFrames(readSessionEventsFirstFrames)
+  // 轮次标记域依赖：倒查 readTurnMarks 与 precis 校验共用会话日志读取 + token 估算
+  bindTurnMarkDeps({
+    readSessionEvents, estimateTokens,
+    langTokens: () => (adminCfg() && adminCfg().langTokens) || null,
+    // ④ 档案行「精确引用 allowPrecis」：precis 标记要按当前模型档案判断是否允许
+    compressParams: (meta) => compressParams(meta),
+  })
   const MemFiles = createMemFiles({
     p, root, readJson, writeJson, listFiles, isTombstone, relOf, uniquePath,
     sanitizeFile, histEntry, newKeywordObj, eventFileName, uid, nowIso, ymPath,
@@ -182,8 +201,38 @@ export function apply(ctx) {
   const isolation = createIsolation(core)
   const { runIsolation, memCmdIsolation, memCmdIsolationRestore, memCmdIsolationClear } = isolation
 
+  // 接口自检（v0.6.0）：判定「能不能跑」的依据从「版本号精确配对」改为「插件依赖的接口是否在位」。
+  // 官方桌面版接口已进入稳定期，同世代子版本之间通常只差内部实现，没必要逐版本复核；
+  // 只做本地能力探测（不联网、不调模型）。
+  //   required（缺了跑不起来）→ 缺失即判定不可运行
+  //   optional（缺了只是少个功能）→ 只记警告，例如压缩引擎、workspaceChanges
+  function probeIface() {
+    const checks = []
+    const add = (name, fn, required) => {
+      let ok = false
+      let detail = ''
+      try { ok = fn() === true } catch (e) { detail = (e && e.message) || 'throw' }
+      checks.push({ name, ok, required: required !== false, detail })
+    }
+    add('tools.register', () => typeof ctx.tools?.register === 'function')
+    add('tools.schemas', () => typeof ctx.tools?.schemas === 'function')
+    add('ctx.effect', () => typeof ctx.effect === 'function')
+    // 以下是「缺了就少个功能」的项，一律 required=false：探测口径多种多样，
+    // 误判成"必需项缺失"会把能跑的版本挡在门外，比漏报更糟。
+    add('session 事件读取', () => {
+      const m = ctx.get('session')
+      return !!(m && (typeof m.eventAt === 'function' || typeof m.snapshotEvents === 'function' || m.surface))
+    }, false)
+    add('compaction 引擎', () => !!findCompactionEngine(ctx).engine, false)
+    add('workspaceChanges.summary', () => {
+      const w = ctx.get('workspaceChanges')
+      return !!(w && typeof w.summary === 'function')
+    }, false)
+    return { checks, at: new Date().toISOString() }
+  }
+
   // 版本更新域（C 档拆分）：execGit/checkUpdate/applyUpdate/memCmdUpdate/startAutoUpdateCheck
-  const update = createUpdate(core, { execFileCb, createHash })
+  const update = createUpdate(core, { execFileCb, createHash, probeIface })
   const {
     UPDATE_PROJECT_URL, execGit, pluginVersionInfo, compareVersions, checkUpdate,
     applyUpdate, downloadUpdateFromManifest, cleanupUpdateCache, rmSyncSafe, rmRecursiveSafe,
@@ -235,10 +284,266 @@ export function apply(ctx) {
   } = semantic
 
   // 查询/回忆域（C 档拆分）：memory_query 实现/往时回忆/捡回/历史（注册壳留主文件）
+  // ── 轮次工具使用（v0.5.4）────────────────────────────────────────────────
+  // 适配插件通过 ctx.get('motionMemoryTurnUsage').register([...]) 登记功能 key；
+  // 轮次查询时按「本轮命中的工具 → 功能 key」分发，由插件自己整理成一句人话。
+  // 形态由注册项的 tools 数组长度决定：0=无工具（恒定触发）/ 1=单工具 / 多个=多工具。
+  const turnUsage = createTurnUsage({
+    getConfig: () => (cfg() && cfg().toolUsage) || {},
+    warn: (m) => { try { console.warn('[motion-memory] ' + m) } catch (e) {} },
+  })
+  try {
+    ctx.provide('motionMemoryTurnUsage', {
+      version: 1,
+      register: (list) => turnUsage.register(list),
+      list: () => turnUsage.list(),
+      clear: () => turnUsage.clear(),
+    })
+  } catch (e) {
+    try { console.warn('[motion-memory] 轮次工具使用服务注册失败：' + (e && e.message)) } catch (e2) {}
+  }
+
+  /**
+   * 内置关键词（v0.5.5）：带中文别名，避免模型在英文词上理解偏。
+   * `stats` = 在当前视图之外**追加**概况；`only` = **只留**概况（隐含 stats）。
+   */
+  const BUILTIN_KEYS = new Map([
+    ['stats', 'stats'], ['概况', 'stats'],
+    ['only', 'only'], ['只看概况', 'only'],
+    ['steps', 'steps'], ['步时间', 'steps'],
+    ['detail', 'detail'], ['明细', 'detail'],
+    ['all', 'all'], ['全部', 'all'], ['*', 'all'],
+  ])
+
+  /** 解析 keys 参数：逗号/分号/空白分隔；中文别名归一；`all` / `*` 表示全部 */
+  function normalizeUsageKeys(keys) {
+    const out = new Set()
+    const raw = Array.isArray(keys) ? keys.join(',') : String(keys || '')
+    for (const part of raw.split(/[,;，；\s]+/)) {
+      const k = part.trim()
+      if (!k) continue
+      out.add(BUILTIN_KEYS.get(k.toLowerCase()) || k)
+    }
+    return out
+  }
+
+  /** 本插件自己的工具：归「有归属」（label 记忆），否则会被算进未认领 */
+  const MEMORY_TOOL_NAMES = ['memory', 'memory_query', 'memory_add', 'memory_turn_mark', 'memory_compress_commit']
+
+  /** 工具 → 功能 key 的反查表；注册表 + 本插件自身工具合并成一张 */
+  function usageRegistry() {
+    const reg = buildRegistryIndex(turnUsage.list())
+    for (const t of MEMORY_TOOL_NAMES) {
+      let set = reg.get(t)
+      if (!set) { set = new Set(); reg.set(t, set) }
+      set.add('记忆')
+    }
+    return reg
+  }
+
+  /**
+   * 概况行（v0.5.5）：步数 / 调用次数 / 文件改动 / 按归属分组的工具计数。
+   * 归属三分见 usage-attrib：有插件的归插件、DSH 自带的归原生、没人认领的单列。
+   * @param index - turn index
+   * @param turnNums - 轮次号数组
+   * @param sid - 会话 id（取文件改动摘要用）
+   * @returns {string[]} 若干行（不含标题）
+   */
+  function summaryLines(index, turnNums, sid) {
+    const lines = []
+    let calls = []
+    let steps = 0
+    for (const t of turnNums) {
+      const rec = index && index.turns && index.turns.get(t)
+      if (!rec) continue
+      calls = calls.concat(rec.calls || [])
+      steps += Object.keys(rec.stepAt || {}).length
+    }
+    const parts = []
+    if (steps) parts.push('步 ' + steps)
+    if (calls.length) parts.push('工具 ' + calls.length + ' 次')
+    if (parts.length) lines.push('  · ' + parts.join(' · '))
+
+    // 归属三分（多轮合并统计）
+    try {
+      const classified = classify(calls, {
+        registry: usageRegistry(),
+        nativeTools: (cfg() && cfg().toolUsage && cfg().toolUsage.nativeTools) || [],
+      })
+      for (const l of formatGroups(classified, { maxItems: 6 })) lines.push(l)
+    } catch (e) {
+      try { console.warn('[motion-memory] 归属统计失败：' + (e && e.message)) } catch (e2) {}
+    }
+
+    // 文件改动（DSH 内置 workspace-changes，仅本 Host 进程内可取）
+    for (const t of turnNums) {
+      const body = changesBody(sid, index.turns.get(t))
+      if (body) lines.push('  · ' + (turnNums.length > 1 ? '轮次 ' + t + ' · ' : '') + body)
+    }
+
+    // 查询记录：本轮调用过记忆插件自己的查询工具 → 告诉模型「这轮已经查过什么」
+    const q = formatQueryLine(calls)
+    if (q) lines.push('  · 查询记录：' + q)
+    return lines
+  }
+
+  /**
+   * 本轮文件改动（来自 DSH 内置 @deepseek-ai/dsh-workspace-changes）。
+   * 该服务只在 Host 进程内保留摘要：Session 释放或 Host 重启后 summary() 返回 undefined，
+   * 此时返回空串——不写「无改动」，避免把「查不到」和「确实没改」混在一起。
+   * @param sid - 会话 id
+   * @param rec - 该轮的 turn 记录（含 changesSeq = workspace/changes 事件的 seq）
+   * @returns 一行正文（不含前缀）；不可用返回空串
+   */
+  function changesBody(sid, rec) {
+    if (!sid || !rec || !rec.changesSeq) return ''
+    let svc
+    try { svc = ctx.get('workspaceChanges') } catch (e) { svc = undefined }
+    if (!svc || typeof svc.summary !== 'function') return ''
+    let sum
+    try { sum = svc.summary(sid, rec.changesSeq) } catch (e) { return '' }
+    if (!sum) return ''
+    const files = Array.isArray(sum.files) ? sum.files : []
+    const total = Number(sum.total) || files.length
+    if (!total) return ''
+    const shown = files.slice(0, 5).map(f => {
+      const name = String(f.display || f.path || '')
+      if (f.binary) return name + '（二进制）'
+      if (f.oversized) return name + '（过大）'
+      return name + ' +' + (Number(f.added) || 0) + '/-' + (Number(f.deleted) || 0)
+    })
+    const more = total > shown.length ? ' 等 ' + total + ' 个' : ''
+    return '文件改动 ' + total + ' 个（+' + (Number(sum.added) || 0) + '/-' + (Number(sum.deleted) || 0) + '）：' + shown.join('、') + more
+  }
+
+  /**
+   * 生成「本轮概况」段，供 query 层的 openTurn 追加。
+   *
+   * 视图规则（v0.5.5）：概况跟着「摘要型视图」走。
+   *   默认 / `:last`            → 自动带概况
+   *   `:full` / `:stepN` / …    → 只出原文，除非 keys 里写了 `stats`（追加）或 `only`（只留概况）
+   *
+   * @param spec - 轮次引用（与 openTurn 同一个 ref，多轮/多会话都支持）
+   * @param keys - 要触发的功能 key（已归一）
+   * @param opts - { forceStats:boolean } 由 query 层判定「这个视图要不要概况」
+   * @returns 带标题的整段文本；无内容返回空串
+   */
+  async function appendTurnUsage(spec, keys, opts) {
+    try {
+      const c = (cfg() && cfg().toolUsage) || {}
+      if (c.enabled === false) return ''
+      const parsed = parseTurnSpec(spec)
+      if (!parsed.ok) return ''
+      const wanted = normalizeUsageKeys(keys)
+      const runAll = wanted.has('all')
+      const wantStats = (opts && opts.forceStats === true) || runAll || wanted.has('only') || wanted.has('stats')
+      const wantDetail = runAll || wanted.has('detail')
+      const blocks = []
+      // 插件 key：去掉内置关键词后剩下的才是插件自定义 key
+      const pluginKeys = [...wanted].filter(k => !['stats', 'only', 'steps', 'detail', 'all'].includes(k))
+      // 显式要概况（区分「自己写的 stats/only」与「all 带出来的」）：
+      // 原文视图只在显式要求时给概况，其余一律不追加。
+      const statsExplicit = wanted.has('stats') || wanted.has('only')
+      for (const sc of parsed.scopes) {
+        if (!sc.sid) continue
+        // 原文视图不追加工具使用信息：模型已经拿到精确内容，再叠一层是重复。
+        //   单步 :step3 —— 尤其如此（要的就是那一步）；
+        //   连续范围 :step3-8 —— 保留，便于看一段过程；
+        //   :full / :user / :tailN —— 照搬原文，不做解析。
+        const rawView = sc.mode === 'full' || sc.mode === 'user' || sc.mode === 'tail'
+          || (sc.mode === 'step' && sc.stepFrom === sc.stepTo)
+        if (rawView && !statsExplicit) continue
+        let events
+        try { events = await readSessionEvents(sc.sid) } catch (e) { continue }
+        const index = turnIndexOf(sc.sid, events)
+        const turnNums = expandTurns(sc.turns, index.maxTurn)
+        if (!turnNums.length) continue
+        const block = []
+        // 概况：步数 / 调用次数 / 归属三分 / 文件改动 / 查询记录
+        if (wantStats) {
+          const lines = summaryLines(index, turnNums, sc.sid)
+          for (const l of lines) block.push(l)
+        }
+        // 原文视图到此为止：只给概况，明细/插件解读不追加
+        if (rawView) {
+          if (block.length) blocks.push(parsed.scopes.length > 1 ? '【' + sc.sid + '】\n' + block.join('\n') : block.join('\n'))
+          continue
+        }
+        // 内置 key `detail`：原生 + 未认领工具的指令明细
+        if (wantDetail) {
+          const calls = []
+          for (const t of turnNums) {
+            const rec = index.turns.get(t)
+            for (const cc of ((rec && rec.calls) || [])) calls.push(cc)
+          }
+          const lines = formatDetail(calls, {
+            registry: usageRegistry(),
+            nativeTools: (cfg() && cfg().toolUsage && cfg().toolUsage.nativeTools) || [],
+          })
+          for (const l of lines) block.push(l)
+        }
+        // 内置 key `steps`：按需展开每步开始时间（概况里不逐条打时间）
+        if (wanted.has('steps') || runAll) {
+          const line = stepTimesLine(index, turnNums)
+          if (line) block.push(line)
+        }
+        // 插件分发：没点名插件 key 也没写 all → 一个插件都不调
+        if (runAll || pluginKeys.length) {
+          const hits = turnUsage.collectHits(index, turnNums)
+          for (const k of [...hits.keys()]) {
+            if (!runAll && !pluginKeys.includes(k)) hits.delete(k)
+          }
+          // 无工具形态恒定触发：即使本轮没命中工具也要叫上
+          for (const item of turnUsage.list()) {
+            if ((runAll || pluginKeys.includes(item.key)) && item.kind === 'no-tool' && !hits.has(item.key)) {
+              hits.set(item.key, [])
+            }
+          }
+          if (hits.size) {
+            const text = await turnUsage.run(hits, { sessionId: sc.sid, turns: turnNums })
+            if (text) block.push(text)
+          }
+        }
+        if (block.length) {
+          blocks.push(parsed.scopes.length > 1 ? '【' + sc.sid + '】\n' + block.join('\n') : block.join('\n'))
+        }
+      }
+      if (!blocks.length) return ''
+      return '【本轮概况】\n' + blocks.join('\n')
+    } catch (e) {
+      try { console.warn('[motion-memory] 轮次概况生成失败：' + (e && e.message)) } catch (e2) {}
+      return ''
+    }
+  }
+
+  /**
+   * 内置 key `steps`：本轮每步的开始时间（精确到单个触发步）。
+   * 工具统计里不打时间（用步号定位就够），时间只在这条内置功能里按需展开。
+   */
+  function stepTimesLine(index, turnNums) {
+    const parts = []
+    for (const t of turnNums) {
+      const rec = index.turns.get(t)
+      const at = (rec && rec.stepAt) || {}
+      const nums = Object.keys(at).map(Number).filter(n => n > 0).sort((a, b) => a - b)
+      if (!nums.length) continue
+      const base = Number(rec.atStart) || 0
+      // 步号前缀必须写 `step`，不能用 `s`：`S<n>` 已被子代理编号占用（S1@5 / sub:S3），
+      // `#s<n>` 已被分句 ID 占用（chunker 的 id#s1），`s1` 两种都会撞。
+      // 用 `step<N>` 与 openTurn 的 `:stepN` 语法同形，输出里的标记可直接回填成查询。
+      const items = nums.slice(0, 12)
+        .map(n => 'step' + n + ' ' + (clockOf(at[n] && at[n].start, base) || '—'))
+      const more = nums.length > 12 ? ' 等 ' + nums.length + ' 步' : ''
+      parts.push((turnNums.length > 1 ? '轮次 ' + t + ' · ' : '') + items.join('、') + more)
+    }
+    if (!parts.length) return ''
+    return '  · 步时间：' + parts.join('；')
+  }
+
   const query = createQuery(core, {
     resolveModelConfig, expandLinks, readTurnUserTextRetry, readAgentActive,
-    activeIndexPath, touchActive, logQuery, recentQueries, readTurnRef,
-    recordModelText, searchAllMemories, semanticHits,
+    activeIndexPath, touchActive, logQuery, recentQueries, readTurnRef, readSubagentMap,
+    recordModelText, searchAllMemories, semanticHits, appendTurnUsage,
   })
   const { memCmdQuery, memCmdRecallPast, memCmdRestore, memCmdHistory } = query
   // 后置注入：admin 溢出重建需 track 函数（运行时才用，避免工厂创建期循环依赖）
@@ -395,11 +700,30 @@ export function apply(ctx) {
     }
     return formatTurnSpec(parsed, indexes, opts || {})
   }
+  /**
+   * 子代理编号表：S1 → childId。
+   * 编号与压缩产物的「子代理名录」同一套（turn-digest 按 catalog 登记顺序编号），
+   * 所以模型看到检查点里的 S3，就能用 `S3@5:last` 直接读那个子代理自己的轮次。
+   * 子代理会话在 sessions 下的目录名就是裸 childId（主会话是 session-<uuid>），readTurnRef 直接可用。
+   */
+  async function readSubagentMap(sid) {
+    try {
+      if (!sid) return {}
+      const events = await readSessionEvents(sid)
+      if (!events || !events.length) return {}
+      const idx = buildTurnIndex(events)
+      const out = {}
+      for (const s of idx.subagents || []) if (s && s.childId) out['S' + s.no] = s.childId
+      return out
+    } catch (e) { return {} }
+  }
+
   // 轮次引用统一读取：ref 格式 `会话id@轮次`（整轮）、`会话id@轮次:step1-2`（步骤段）、
   // `会话id@轮次:tailN`（节约视图：用户要求 + 末尾 N 步，与对话跟踪 truncated 同一组装思路）、
   // 兼容节约模式产生的 `会话id@轮次:truncated` 与句子切分后缀 `#sN`（剥掉后回退到轮次级）
   // v0.5.3 新增轻量视图与多值：`:user`（只看用户）、`:last`（用户+末步输出）、
   //   `@1,3,5-8`（多轮）、`会话a@1-3; 会话b@7`（多会话）——这些走 readTurnsDigest（索引切片）。
+  // `S1@5:last` / `sub:S1@5`：子代理编号，由 query 层先换成 childId（见 turn-marks 的 expandSubRef）。
   async function readTurnRef(ref, cap) {
     const s = String(ref || '')
     // 剥掉 #sN 句子切分后缀 与 :truncated/:truncated#sN 节约模式后缀
@@ -1225,6 +1549,59 @@ export function apply(ctx) {
       return decision
     }
   })
+  // 轮次标记注入（P0 上下文版）：每轮第一步给模型一行轮次号。
+  // 为什么需要：DSH 原生上下文不带轮次编号，模型说不出「第 12 轮」，
+  // memory_turn_mark(turns="12.1") 就无从下手；压缩产物里的 `■ 轮次 N` 只有压缩后才出现，
+  // 压缩前必须由这里补上编号。成本：每轮一条 notice，约 30 tok。
+  // 关：cfg.injectTurnMark === false（或总开关 inject=false）。
+  const turnMarkSeen = new Map()
+  const turnMarkDate = new Map()   // sid → 最近一次写过的完整日期（yyyy.mm.dd），同日就省略
+  // 压缩后的「一次性说明」：下一次 agent/pre-step 插一条，告诉模型上下文已经变短、
+  // 细节要回读不要猜。发完即删（只发一次）。由 memCmdCompressCommit 写入。
+  const compressNotice = new Map()
+  ctx.on('agent/pre-step', async ({ agent, turn, step }, next) => {
+    const decision = await next()
+    if (decision.kind === 'reject') return decision
+    if (cfg().inject === false) return decision
+    if (isSubagentSession(agent)) return decision
+    const t = Number(turn)
+    if (!Number.isFinite(t) || t <= 0 || Number(step) !== 1) return decision
+    try {
+      const sid = agent && (agent.id || (agent.session && agent.session.id))
+      if (!sid) return decision
+      const lines = []
+      // ① 压缩后的一次性说明（不看 injectTurnMark：这是「上下文已经变短」的必要交代，
+      //    且只在压缩后的下一轮出现一次，之后靠检查点自带的【回读】行常驻）
+      const cn = compressNotice.get(sid)
+      if (cn) {
+        compressNotice.delete(sid)
+        lines.push(...compressNoticeLines(cn))
+      }
+      // ② 轮次编号（每轮一次，约 30 tok）。关：cfg.injectTurnMark === false
+      if (cfg().injectTurnMark !== false && (turnMarkSeen.get(sid) || 0) < t) {
+        if (turnMarkSeen.size > 200) { turnMarkSeen.clear(); turnMarkDate.clear() }
+        turnMarkSeen.set(sid, t)
+        // 只给「轮次 + 日期」两行。日期同日简化、跨日补全：
+        // 向上看最近一次写过的完整日期，同日只写 HH:MM，跨日（或本进程还没写过）写完整 YYYY-MM-DD HH:MM。
+        const pad2 = (v) => String(v).padStart(2, '0')
+        const now = new Date()
+        const ymd = now.getFullYear() + '-' + pad2(now.getMonth() + 1) + '-' + pad2(now.getDate())
+        const hm = pad2(now.getHours()) + ':' + pad2(now.getMinutes())
+        const stamp = turnMarkDate.get(sid) === ymd ? hm : ymd + ' ' + hm
+        turnMarkDate.set(sid, ymd)
+        lines.push('轮次 ' + t, stamp)
+      }
+      if (!lines.length) return decision
+      const note = createUserMessage({
+        content: [{ type: 'text', text: ['<system-reminder>'].concat(lines, ['</system-reminder>']).join('\n') }],
+        source: { kind: 'motion-memory', plugin: 'motion-memory', form: 'notice', summary: 'turn-mark #' + t },
+      })
+      return { kind: 'enter', messages: [...decision.messages, note] }
+    } catch (e) {
+      return decision
+    }
+  })
+
   // memory_notify：会话级变更注入开关（默认开；off 后本会话停止接收 diff 注入，查询/写入不受影响）
   async function memCmdNotify(args, meta) {
     const sid = (meta && meta.session) || ''
@@ -1338,7 +1715,8 @@ export function apply(ctx) {
   tool('memory_query', '运动记忆·查询/回忆：开工总览（默认：必要+当前活跃+索引+最近事件）；keyword=匹配记忆标题列表；open=阅读指定标题（关联展开+历史记录）；openTurn=按轮次定位对话（会话id@轮次[:step|:tailN|:user|:last]，支持 1,3,5-8 多轮与分号多会话，:user 只看用户最省）；recent=最近事件条数；enhance=true 深度增强。跨智能体查询流程：① 先 agents=true 列出所有可用智能体概览（显示 id+DSH 显示名，如 preset:cordis（创造模式），及各自重要/事件/周期记忆量）→ ② 再 ownerKey=preset:xxx（概览中的 id）配合 keyword=词 / open=标题 / recent=n 定向查询该智能体的关键词、周期、事件记忆文件；ownerKey=all 查询所有智能体。纯文件读取不调模型（enhance 除外）。', {
     keyword: { type: 'string', description: '匹配词：列出重要/周期记忆标题中包含该词（或内容包含）的条目' },
     open: { type: 'string', description: '阅读指定标题的记忆文件（展开关联+历史记录）' },
-    openTurn: { type: 'string', description: '按轮次定位历史对话（低开销，不必全读原文）：会话id@轮次（整轮）；会话id@轮次:stepN|:stepN-M（步数段）；会话id@轮次:tailN（用户要求+末尾N步）；会话id@轮次:user（只看用户说了什么，最省）；会话id@轮次:last（用户要求+模型末步输出）。多值：会话id@1,3,5-8（逗号/区间）；多会话：会话a@1-3; 会话b@7,9（分号分隔，可各自带视图后缀）。被压缩过的轮次会自动附「第 n 次压缩 · 轮次 a-b」索引（只给编号，不给摘要正文）' },
+    openTurn: { type: 'string', description: '按轮次定位历史对话（低开销，不必全读原文）：会话id@轮次（整轮）；会话id@轮次:stepN|:stepN-M（步数段）；会话id@轮次:tailN（用户要求+末尾N步）；会话id@轮次:user（只看用户说了什么，最省）；会话id@轮次:last（用户要求+模型末步输出）。多值：会话id@1,3,5-8（逗号/区间）；多会话：会话a@1-3; 会话b@7,9（分号分隔，可各自带视图后缀）。被压缩过的轮次会自动附「第 n 次压缩 · 轮次 a-b」索引（只给编号，不给摘要正文）；子代理用 S 编号（与压缩产物「子代理名录」同号）：S3@1-40:last = 第 3 个子代理的全程摘录，sub:S3@5 = 它的第 5 轮' },
+        keys: { type: 'string', description: 'openTurn 专用：叠加「本轮概况」之外的内容。逗号分隔可多项。内置关键词（含中文别名）：stats/概况 = 在原文视图之外追加概况；only/只看概况 = 只要概况、不要原文；steps/步时间 = 每步开始时间；detail/明细 = 原生与未认领工具的指令明细；all/全部 = 所有已注册插件的解读 + 明细。插件自定义 key 直接写名字（如 ci.symbols）。不填时：默认视图（用户+末尾步）自带概况，原文视图不附任何段。' },
     recent: { type: 'integer', description: '返回最近 n 条事件记忆总览（默认取配置 recentOverviewN）' },
     enhance: { type: 'boolean', description: 'true 时启用深度查询增强（调模型整合关联展开与上下文，较慢）' },
     queryHistory: { type: 'integer', description: 'open 时附带的查询记录条数；-1=5，>=0 用该值，缺省按配置（0=不附带）' },
@@ -1362,6 +1740,749 @@ export function apply(ctx) {
     forgetIndexes: { type: 'array', items: { type: 'integer' }, description: 'kind=update 遗忘更新历史索引' },
     promote: { type: 'boolean', description: 'kind=reattach 时 true=同时从补充移动回重要（短时间多分）' },
   }, [], memCmdAdd)
+  // 9. 轮次意图标记（intent-only：只校验并回显——本次 tool/call 已由宿主写进会话日志；
+  //    不落盘、不改表层、不触发压缩。压缩后端将来读 readTurnMarks(sid) 自行消费）
+  const TURN_MARK_DESC = [
+    'memory_turn_mark — 为会话压缩标注轮次意图（只记录，不触发压缩）',
+    'op=fold    本轮不必再回顾，折成一行描述。用于：已废弃的试错、被后续推翻的方案',
+    'op=keep    必须全文保留。用于：原始设计、需求原文、用户明确要求保留的内容',
+    'op=precis  重述本轮用户发言以省预算。用于：长日志/大段粘贴/报错堆栈；',
+    '           文件路径与全大写报错码必须保留，数值可概括但要写"原文另有 N 处数值"',
+    '优先级 keep > precis > fold；同一轮可多次标记，后写覆盖先写。',
+    '子代理用 S 编号（如 S3）：S3 = 第 3 个子代理的**最后一次注入**（重启激活后取新结论），',
+    '           与压缩产物里的「子代理名录 / 注入」同号；原文用 memory_query(openTurn="S3@1-40:last") 回读。',
+    '标记完成后用 memory_compress_commit 提交，否则不会压缩。',
+    '轮次编号来自每轮开头注入的一行「运动记忆·轮次 #N」（子代理用 S 编号，不在此列）。',
+  ].join('\n')
+  tool('memory_turn_mark', TURN_MARK_DESC, {
+    op: { type: 'string', enum: ['fold', 'keep', 'precis'], description: '标记类型：fold 折叠 / keep 全文保留 / precis 重述省预算' },
+    turns: { type: 'string', description: '轮次：38 / 38,41 / 38-42 / 38,41-43；子轮次写 轮.子（如 12.2）；子代理写 S3 / sub:S3 / S1,S3' },
+    reason: { type: 'string', description: 'op=fold 必填且 ≥10 字；op=keep 选填（默认「用户要求保留」）' },
+    precis: { type: 'string', description: 'op=precis 必填：重述后的正文' },
+  }, ['op', 'turns'], memCmdTurnMark)
+
+  // 10. 会话压缩提交（批次 3：dryRun 预演 + 真写入；写入只走手动路径 compactNow）
+  //     真写入必须五条校验全过；任何异常都捕获成 {ok:false}，绝不打断会话。
+  const fmtNum = (n) => {
+    const v = Number(n)
+    return String(Math.round(Number.isFinite(v) ? v : 0)).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+  }
+
+  // 当前模型的压缩参数：compress 基础值 + profiles 命中行覆盖（id=default 兜底全模型）。
+  // 只读配置；enabled/backend 决定真写入是否放行。
+  function compressParams(meta) {
+    const c = (cfg() && cfg().compress) || {}
+    const rows = Array.isArray(cfg() && cfg().profiles) ? cfg().profiles : []
+    const provider = String((meta && meta.provider) || '')
+    const model = String((meta && meta.model) || '')
+    const full = provider && model ? provider + '/' + model : ''
+    let hit = null
+    if (full || model) {
+      for (const r of rows) {
+        if (!r || !Array.isArray(r.models)) continue
+        if ((full && r.models.indexOf(full) >= 0) || (model && r.models.indexOf(model) >= 0)) { hit = r; break }
+      }
+    }
+    if (!hit) for (const r of rows) if (r && r.id === 'default') { hit = r; break }
+    const pick = (k, dflt) => {
+      if (hit && hit[k] !== undefined && hit[k] !== null && hit[k] !== '') return hit[k]
+      if (c[k] !== undefined && c[k] !== null && c[k] !== '') return c[k]
+      return dflt
+    }
+    const contextTokens = Math.max(1, Number((adminCfg() && adminCfg().contextTokens) || 128000) || 128000)
+    const rawBudget = pick('budget', 15000)
+    let budget = 15000
+    if (typeof rawBudget === 'number' && Number.isFinite(rawBudget)) {
+      budget = Math.max(0, Math.round(rawBudget))
+    } else {
+      const s = String(rawBudget || '').trim()
+      if (/^\d+$/.test(s)) budget = Number(s)
+      else {
+        const m = s.match(/^(\d+(?:\.\d+)?)%$/)
+        if (m) budget = Math.round(contextTokens * Number(m[1]) / 100)
+      }
+    }
+    return {
+      enabled: pick('enabled', true) !== false,
+      backend: String(pick('backend', 'native') || 'native'),
+      budget,
+      mode: String(pick('mode', 'dynamic') || 'dynamic'),
+      hintTokens: Math.max(0, Math.round(Number(pick('hintTokens', 1200)) || 0)),
+      retainTokens: Math.max(0, Math.round(Number(pick('retainTokens', 0)) || 0)),
+      // ② 触发：手动入口开关（设置页/命令都走这条判断）；autoTrigger 属批次 5，暂未接自动路径
+      manualCommand: pick('manualCommand', true) !== false,
+      autoTrigger: String(pick('autoTrigger', '0.8') || '0.8'),
+      // ④ 档案行：是否需要模型参与（批次 5 未接）／是否允许 precis 重述（已接，见 memory_turn_mark）
+      allowModelCompress: pick('allowModelCompress', false) === true,
+      allowPrecis: pick('allowPrecis', true) !== false,
+      // ⑥ 轮次标记（只影响压缩产物的块头，与每轮注入的「轮次 N」是两套）
+      turnMarks: pick('turnMarks', true) !== false,
+      turnMarksTime: pick('turnMarksTime', false) === true,
+      // 子代理：单条截断、总池、开关、只回一句已完成的过滤（v15 新增配置项）
+      subagentTokens: Math.max(0, Math.round(Number(pick('subagentTokens', 150)) || 150)),
+      subPoolTokens: Math.max(0, Math.round(Number(pick('subPoolTokens', 1500)) || 1500)),
+      includeSubagents: pick('includeSubagents', true) !== false,
+      subagentSkipDone: pick('subagentSkipDone', false) === true,
+      fullCap: Math.max(1, Math.round(Number(pick('fullCap', 5)) || 5)),
+      window: Math.max(0, Math.round(Number(pick('window', 0)) || 0)),
+      onLimit: String(pick('onLimit', 'ask') || 'ask'),
+      model: full,
+    }
+  }
+
+  // ── 压缩记录（本地留档，不进模型上下文）──────────────────────────
+  // 每次**真写入**成功追加一条，供三处调阅：
+  //   ① 会话界面：/mmcompact 的返回本身就是一步可见输出，不进上下文；
+  //   ② 记忆页「轮次总结」：按轮次号穿插显示，可点开看产物预览；
+  //   ③ 设置页「会话压缩 → ⑨ 最近记录」：读同一份文件。
+  function compressRecordDir() { return p(root(), '.cache', '压缩记录') }
+  function compressRecordPath(sid, when) {
+    const ms = when instanceof Date ? when.getTime() : (typeof when === 'number' ? when : Date.parse(String(when || '')))
+    const d = new Date(Number.isFinite(ms) ? ms : Date.now())
+    const base = sanitizeFile(String(sid || '')).replace(/^session-/, '')
+    return p(compressRecordDir(), String(d.getFullYear()), ('0' + (d.getMonth() + 1)).slice(-2),
+      'session-' + base + '.json')
+  }
+  async function appendCompressRecord(sid, rec) {
+    try {
+      if (!sid) return ''
+      const fp = compressRecordPath(sid, rec && rec.at)
+      const cur = (await readJson(fp)) || { schemaVersion: 1, sid: String(sid), records: [] }
+      if (!Array.isArray(cur.records)) cur.records = []
+      cur.schemaVersion = 1
+      cur.sid = String(sid)
+      cur.updatedAt = (rec && rec.at) || new Date().toISOString()
+      cur.records.push(rec || {})
+      // 单会话最多保留最近 200 次（超长跑不会无限膨胀）
+      if (cur.records.length > 200) cur.records = cur.records.slice(-200)
+      await writeJson(fp, cur)
+      return fp
+    } catch (e) { return '' }
+  }
+  async function readCompressRecords(sid, limit) {
+    const out = []
+    const cap = Math.max(1, Math.min(200, Number(limit) || 50))
+    try {
+      const base = compressRecordDir()
+      let files = []
+      try { files = await listFiles(base, true) } catch (e) { files = [] }
+      // 记录按 年/月 分目录：必须跨月扫，不能只查当月路径（否则跨月旧记录读不到）
+      const want = sid ? ('session-' + sanitizeFile(String(sid)).replace(/^session-/, '') + '.json') : ''
+      files = files.filter(f => {
+        const nm = String((f && (f.name || f.path)) || '')
+        return /session-.*\.json$/.test(nm) && (!want || nm.slice(-want.length) === want)
+      })
+      files.sort((a, b) => String(b.path).localeCompare(String(a.path)))
+      for (const f of (want ? files : files.slice(0, 20))) {
+        const cur = await readJson(f.path)
+        if (cur && Array.isArray(cur.records)) out.push(...cur.records)
+      }
+    } catch (e) {}
+    out.sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')))
+    return out.slice(0, cap)
+  }
+
+
+  // ── 压缩前的「模型预选」（allowModelCompress / 命令 model / 工具 args.model）──
+  //   让模型对候选轮次给出 fold / keep / precis；没列出的轮次仍按方案自动分配。
+  //   手动标记优先：只补空白，不覆盖 memory_turn_mark 的结果。
+  //   结果按 sid + 事件数 + 模式缓存 10 分钟（先预演再执行常连着跑，别烧两遍 token）。
+  const modelSelectCache = new Map()
+  function selectLine(info) {
+    if (!info) return ''
+    if (!info.ok) return '模型预选未生效：' + info.reason + '（按方案自动分配）'
+    const st = info.stat || {}
+    return '模型预选：' + (st.fold || 0) + ' fold／' + (st.keep || 0) + ' keep／' + (st.precis || 0) + ' precis'
+      + '（列出 ' + info.listed + ' 轮' + (info.omitted ? '，另 ' + info.omitted + ' 轮超长未列' : '')
+      + '｜' + info.model + '）'
+      + (info.kept ? '｜已有手动标记 ' + info.kept + ' 轮未覆盖' : '')
+      + (info.keepDemoted && info.keepDemoted.length ? '｜keep 超限降为 fold：' + info.keepDemoted.join(',') : '')
+      + (info.cached ? '｜复用 10 分钟内结果' : '')
+  }
+  async function modelSelectMarks(input) {
+    const it = input || {}
+    const sid = it.sid
+    const index = it.index
+    const baseMarks = it.baseMarks
+    const cp = it.params || {}
+    const meta = it.meta || {}
+    const events = it.events || []
+
+    const cands = selectCandidateTurns(index, {
+      tailKeep: Math.max(1, Number(cp.fullCap) || 5),
+      maxTurns: 120,
+    })
+    if (!cands.length) return { ok: false, reason: '没有可判断的轮次（都落在尾部保留区）' }
+    const ask = (baseMarks && typeof baseMarks.has === 'function') ? cands.filter(t => !baseMarks.has(t)) : cands
+    if (!ask.length) return { ok: false, reason: '候选轮次都已有手动标记' }
+
+    const capChars = Math.max(2000, Math.min(14000, Math.round((Number(cp.budget) || 15000) * 0.8)))
+    const built = buildSelectPrompt(index, ask, { capChars })
+
+    let mc = null
+    try {
+      const pv = String(meta.modelProvider || '')
+      const mn = String(meta.modelName || '')
+      const adm = resolveModelConfig()
+      if (pv && mn) mc = { provider: pv, model: mn, outputTokens: 1200, extraJson: adm && adm.extraJson }
+      else if (adm && adm.provider && adm.model) mc = { provider: adm.provider, model: adm.model, outputTokens: 1400, extraJson: adm.extraJson }
+    } catch (e) { mc = null }
+    if (!llm || !mc) return { ok: false, reason: '没有可用模型（会话模型与管理模型都取不到）' }
+
+    const ck = String(sid || '') + '/' + events.length + '/' + String(cp.mode || '')
+    const hit = modelSelectCache.get(ck)
+    if (hit && Date.now() - hit.at < 10 * 60 * 1000) {
+      const m0 = mergeSelectMarks(baseMarks, hit.list)
+      return {
+        ok: true, marks: m0.marks, added: m0.added, kept: m0.kept, stat: m0.stat,
+        listed: hit.listed, omitted: hit.omitted, model: hit.model,
+        keepDemoted: hit.keepDemoted, cached: true,
+      }
+    }
+
+    let text = ''
+    const collect = (async () => {
+      const streamOpts = {
+        provider: mc.provider, model: mc.model, maxTokens: mc.outputTokens,
+        messages: [{
+          id: 'mm-sel-1', role: 'user',
+          content: [{ type: 'text', text: built.text }],
+          source: { kind: 'motion-memory', plugin: 'motion-memory' },
+        }],
+      }
+      if (mc.extraJson && typeof mc.extraJson === 'object') {
+        try { Object.assign(streamOpts, JSON.parse(JSON.stringify(mc.extraJson))) } catch (e) {}
+      }
+      for await (const chunk of llm.stream(streamOpts)) {
+        if (chunk.type === 'text-delta') text += chunk.text
+        else if (chunk.type === 'block-end' && chunk.block && chunk.block.type === 'text') text += chunk.block.text
+      }
+    })()
+    collect.catch(() => {})
+    let timedOut = false
+    try {
+      await Promise.race([
+        collect,
+        new Promise((res) => { setTimeout(() => { timedOut = true; res(null) }, 60000) }),
+      ])
+    } catch (e) {
+      return { ok: false, reason: '模型调用失败：' + String((e && e.message) || e) }
+    }
+    if (timedOut) return { ok: false, reason: '模型 60 秒未返回' }
+    if (!String(text).trim()) return { ok: false, reason: '模型返回空' }
+
+    const parsed = parseSelectReply(text, new Set(built.listed))
+    if (!parsed.list.length) {
+      return { ok: false, reason: '解析不出有效标记（' + String(text).replace(/\s+/g, ' ').slice(0, 60) + '）' }
+    }
+    const merged = mergeSelectMarks(baseMarks, parsed.list)
+    modelSelectCache.set(ck, {
+      at: Date.now(), list: parsed.list,
+      listed: built.listed.length, omitted: built.omitted.length,
+      model: mc.provider + '/' + mc.model, keepDemoted: parsed.keepDemoted,
+    })
+    if (modelSelectCache.size > 12) {
+      for (const k of modelSelectCache.keys()) { if (modelSelectCache.size <= 6) break; modelSelectCache.delete(k) }
+    }
+    return {
+      ok: true, marks: merged.marks, added: merged.added, kept: merged.kept, stat: merged.stat,
+      listed: built.listed.length, omitted: built.omitted.length, model: mc.provider + '/' + mc.model,
+      keepDemoted: parsed.keepDemoted, dropped: parsed.dropped,
+    }
+  }
+
+  const COMPRESS_COMMIT_DESC = [
+    'memory_compress_commit — 会话压缩（默认只预演不写）',
+    'dryRun=true（默认）：计算压缩计划并逐条对账，返回轮次分配、体积、标记统计与 5 条校验结果；不写表层。',
+    'dryRun=false：真正写入。需 compress.enabled=true 且 backend=digest，且 5 条校验全部通过；',
+    '                 写盘走两条互补路径（自动选）：轮次内有 open turn → compactRegion；轮次外（命令入口）→ compactNow。',
+    '                 writePath 字段会回报实际走了哪条；区间为原生全前缀 [surface[0], cutoff]，append 待批次 4。',
+    '预算/模式来自配置 compress.budget（默认 15000）、compress.mode（dynamic / trunc-dynamic / trunc）。',
+    '什么时候该用：① 用户说「压一下 / 太长了」；② 上下文快满且你判断前面若干轮不必再原文回顾；③ 已用 memory_turn_mark 标过 fold/keep。',
+    '建议顺序：先 dryRun（默认）看分配与 5 条校验 → 满意再 dryRun=false 写入。标记是正交能力，不标也能压（按默认规则分配）。',
+    'model=true：压缩前先让模型对较早的轮次做一次取舍（fold 折一行 / keep 保全文 / precis 重述），没被列到的轮次仍按方案分配；',
+    '            allowModelCompress 打开时自动做，不用传。模型调用失败会回退到自动分配，不会阻断压缩。',
+    '到上限（atLimit / 丢弃轮次）时两条路：① model=true 让模型重排，挤掉已完成的轮次；② mode=trunc / trunc-dynamic 换截断方案。',
+  ].join('\n')
+
+  async function memCmdCompressCommit(args, meta) {
+    const a = args || {}
+    const dry = a.dryRun !== false
+    try {
+      // 引擎解析：desktop 的 preset 把 compaction 放在 isolate scope 里，
+      // root 的 ctx.get 拿不到，findCompactionEngine 会跨 scope 沿 registry 捞。
+      const found = findCompactionEngine(ctx)
+      const engine = found.engine
+      if (!engine) {
+        return {
+          ok: false,
+          text: '压缩引擎不可用：没找到 compaction 服务（已尝试 ctx.get / reflect.get / registry）'
+            + (found.names.length ? '；当前环境已 provide：' + found.names.slice(0, 14).join(', ') : ''),
+        }
+      }
+
+      const sid = String((meta && meta.session) || '')
+      if (!sid) return { ok: false, text: '当前会话不可用' }
+
+      // 第 1 步：当前模型参数（enabled && backend==='digest' 才允许真写入）
+      const params = compressParams({ provider: meta && meta.modelProvider, model: meta && meta.modelName })
+      // 斜杠命令的临时预算：/mmcompact 20000 只影响这一次，不改配置
+      const budgetOnce = Math.round(Number(a.budget))
+      // /mmcompact 的语义＝「用记忆插件方案」：本次强制 digest（只影响这一次，不改配置）
+      // 主开关 enabled 仍须为 true，否则下面照旧拒写
+      if (!dry && String((meta && meta.toolContext) || '') === 'mmcompact') params.backend = 'digest'
+      if (Number.isFinite(budgetOnce) && budgetOnce > 0) params.budget = budgetOnce
+      // 临时方案（/mmcompact trunc）：只影响这一次，不改配置
+      const modeOnce = String(a.mode || '')
+      if (modeOnce === 'trunc' || modeOnce === 'trunc-dynamic' || modeOnce === 'dynamic') params.mode = modeOnce
+      // ② 手动命令开关：只拦**命令入口**（/mmcompact；兼容旧的 mmcompress toolContext）；模型工具 memory_compress_commit 不受它管
+      //    开关语义是「允不允许人手动敲命令压一次」，不是「准不准模型按标记压」
+      const viaCmd = String((meta && meta.toolContext) || '')
+      if (params.manualCommand === false && (viaCmd === 'mmcompress' || viaCmd === 'mmcompact')) {
+        return {
+          ok: false,
+          text: '✘ 手动压缩命令已禁用：设置 → 运动记忆 · 会话压缩 → ② 触发 → 手动命令。'
+            + '模型工具 memory_compress_commit 不受此开关影响；/mmcompact status 始终可看配置。',
+        }
+      }
+      if (!dry && (params.enabled !== true || params.backend !== 'digest')) {
+        return {
+          ok: false,
+          text: '✘ 未写入：压缩后端未启用 digest（当前 enabled=' + String(params.enabled)
+            + '、backend=' + params.backend + '；需 enabled=true 且 backend=digest）',
+        }
+      }
+
+      // 第 2 步：读日志 + 标记，算计划（与 dryRun 同一条链路）
+      let events = []
+      try { events = (await readSessionEvents(sid)) || [] } catch (e) {
+        return { ok: false, text: '会话日志读取失败：' + String((e && e.message) || e) }
+      }
+      if (!events.length) return { ok: false, text: '会话日志为空（无可压缩内容）' }
+
+      const marks = await readTurnMarks(sid).catch(() => new Map())
+      const langTokens = (adminCfg() && adminCfg().langTokens) || null
+
+      // 索引只建一次：预选与分配共用（18MB 日志里 buildTurnIndex 是唯一较慢的一步）
+      const planIndex = buildTurnIndex(events)
+      // 模型预选：压缩前让模型先决定哪些轮 fold / keep / precis。
+      //   开关来源：档案 allowModelCompress / 命令 model / 工具 args.model；args.noModel 可临时关掉
+      let selInfo = null
+      let planMarks = marks
+      const wantModel = a.noModel !== true && (
+        a.model === true || a.modelSelect === true
+        || String((meta && meta.forceModel) || '') === '1'
+        || params.allowModelCompress === true
+      )
+      if (wantModel) {
+        selInfo = await modelSelectMarks({
+          sid, events, index: planIndex, baseMarks: marks, params, meta,
+        }).catch((e) => ({ ok: false, reason: String((e && e.message) || e) }))
+        if (selInfo && selInfo.ok && selInfo.marks) planMarks = selInfo.marks
+      }
+
+      const planInput = {
+        sid, events, index: planIndex, marks: planMarks,
+        mode: params.mode,
+        budget: params.budget,
+        hintTokens: params.hintTokens,
+        retainTokens: params.retainTokens,
+        subagentTokens: params.subagentTokens,
+        subPoolTokens: params.subPoolTokens,
+        includeSubagents: params.includeSubagents,
+        subagentSkipDone: params.subagentSkipDone,
+        fullCap: params.fullCap,
+        window: params.window,
+        turnMarks: params.turnMarks,
+        turnMarksTime: params.turnMarksTime,
+        langTokens,
+      }
+
+      // 到极限的判据（三方案通用）：atLimit（dynamic 下全文数不够）/ overBudget / 真的丢了轮次
+      const hitLimit = (d) => !!(d && (d.atLimit || d.overBudget || Number(d.droppedCount) > 0))
+      if (dry) {
+        // onLimit：预演阶段就告知「到极限会怎么办」，不等真写入才发现
+        let r = runDryRun(planInput)
+        if (hitLimit(r.data)) {
+          const pol = String(params.onLimit || 'ask')
+          if (pol === 'to-trunc' || pol === 'to-trunc-dynamic') {
+            const nm = pol === 'to-trunc' ? 'trunc' : 'trunc-dynamic'
+            if (r.data.mode !== nm) {
+              const r2 = runDryRun({ ...planInput, mode: nm })
+              r = { ...r2, text: r2.text + '\n（预演：已达上限，按 onLimit=' + pol + ' 会自动从 ' + params.mode + ' 降级为 ' + nm + '）' }
+            }
+          } else {
+            const tail = pol === 'stop'
+              ? '\n（预演：已达上限，onLimit=stop → 真写入会放弃这次压缩）'
+              : '\n（预演：已达上限。两条路可选：① 先让模型重排轮次再压 → /mmcompact model；'
+                + '② 换截断方案 → /mmcompact trunc（或 trunc-dynamic）；也可调大预算 → /mmcompact 20000）'
+            r = { ...r, text: r.text + tail }
+          }
+        }
+        const sl = selectLine(selInfo)
+        return { ok: true, text: sl ? r.text + '\n' + sl : r.text, data: r.data }
+      }
+
+      // 第 3 步：五条校验全部通过才写（dryRun 只报，这里阻断）
+      // fitRender：产物必须 ≤ 预算（标题/轮次前缀/末步标签都占 token，按超出量回缩座位预算）
+      // nativeFullRange：批次 3 走引擎原生 [surface[0], cutoff]，中间丢弃不构成切洞
+      let pending = computePlan({ ...planInput, fitRender: true, nativeFullRange: true })
+      // onLimit 接入（v15）：到极限时按配置 
+      //   stop → 直接放弃；to-trunc-dynamic / to-trunc → 自动换方案重算一次；ask → 只提示
+      let limitNote = ''
+      if (hitLimit(pending.data)) {
+        const pol = String(params.onLimit || 'ask')
+        if (pol === 'stop') {
+          return {
+            ok: false,
+            text: '✘ 未写入：已达预算上限（onLimit=stop）——全文 ' + pending.data.fullCount
+              + ' / 丢弃 ' + pending.data.droppedCount + '；可调大 compress.budget 或改 mode 后再试。',
+            data: { checks: pending.data.checks, passed: pending.data.passed },
+          }
+        }
+        if (pol === 'to-trunc' || pol === 'to-trunc-dynamic') {
+          const nm = pol === 'to-trunc' ? 'trunc' : 'trunc-dynamic'
+          if (pending.data.mode !== nm) {
+            pending = computePlan({ ...planInput, mode: nm, fitRender: true, nativeFullRange: true })
+            limitNote = '（已达上限，按 onLimit=' + pol + ' 从 ' + params.mode + ' 降级为 ' + nm + '）'
+          }
+        } else {
+          limitNote = '（已达上限，仍按 ' + pending.data.mode + ' 压。想要更狠：① /mmcompact model 让模型先重排；'
+            + '② /mmcompact trunc 换截断方案）'
+        }
+      }
+      if (!pending.data.ok) {
+        const fails = pending.data.checks.filter(c => !c.ok).map(c => '✘ ' + c.name + '：' + c.detail)
+        return {
+          ok: false,
+          text: '✘ 未写入：五条校验未全部通过（' + pending.data.passed + '/5）\n' + fails.join('\n'),
+          data: { checks: pending.data.checks, passed: pending.data.passed },
+        }
+      }
+
+      // 第 4 步：取当前 agent
+      const agent = meta && meta._execAgent
+      if (!agent) return { ok: false, text: '无法取得当前 agent' }
+
+      // 装补丁：force=true 不看配置里的 backend —— 命令语义就是「用记忆插件方案压」。
+      // 同时把本次算出的最终 mode / 预算 / marks（含模型预选）交给 patch，
+      // 因为 summarize 里的计划是 patch 内部重算的，不传会退回配置值、丢掉模型选择。
+      setOnce(sid, {
+        params: { mode: pending.mode, budget: params.budget },
+        marks: planMarks,
+      })
+      let installed = false
+      try { installed = installCompressBackend(ctx, { force: true }) } catch (e) {
+        try { if (ctx.logger && typeof ctx.logger.warn === 'function') ctx.logger.warn('motion-memory: installCompressBackend failed: ' + String((e && e.message) || e)) } catch (e2) {}
+      }
+      if (!installed) {
+        clearOnce(sid)
+        return {
+          ok: false,
+          text: '✘ 压缩未写入：找到了 compaction 实例（' + found.via + '），但装不上 digest 补丁'
+            + '（实例上缺 summarize / compactRegion，可能是 DSH 版本变化）。'
+            + '配置里 enabled=true 了吗？当前 enabled=' + String(params.enabled),
+        }
+      }
+
+      // 第 5 步：调引擎写盘。两条路径**互补**（见 compactWithFallback）：
+      //   ① compactRegion(owner='current-turn') —— 会话里有 open turn（模型在工具调用里触发）
+      //   ② compactNow(owner=null) —— 空闲且无 open turn（人在输入框敲 /mmcompact，命令在轮次外）
+      // 命令入口通常是 ②，所以先试 ①，命中 "no open turn" 自动换 ②（选区口径一致）。
+      const nodes = surfaceNodesOf(agent)
+      if (!nodes || nodes.length < 2) {
+        clearOnce(sid)
+        return { ok: false, text: '✘ 压缩未完成：读不到会话表面节点（agent.session.surface 形状不符）', data: { checks: pending.data.checks } }
+      }
+      // 原生手动压缩的选区口径是 [surface[0], surface[n-2]]（留最后一个节点在表外）
+      let picked = null
+      let endIdx = nodes.length - 2
+      // 配对不平衡时往前退几个节点重试：validateSurfaceRegion 会在切点落在
+      // 未闭合 tool-call 上时抛错，退一步通常就能找到合法切点
+      for (let attempt = 0; attempt < 12 && endIdx >= 0; attempt++, endIdx--) {
+        picked = await compactWithFallback(engine, agent, nodes[0], nodes[endIdx], {
+          logger: ctx.logger,
+          sourceCommandId: 'mmcompact',
+        })
+        if (picked.result) break
+        const msg = String((picked.error && picked.error.message) || '')
+        // 只有「切点/配对」类错误值得重试，其余立即失败
+        if (!/pair|partner|balance|orphan|tool-call|tool call|span|boundary/i.test(msg)) break
+      }
+      const result = picked && picked.result
+      const enginePath = (picked && picked.path) || 'compactRegion'
+      if (!result) {
+        const msg = String((picked && picked.error && picked.error.message) || '引擎未选出可压缩区间')
+        try { if (ctx.logger && typeof ctx.logger.warn === 'function') ctx.logger.warn('motion-memory: digest compaction failed (' + enginePath + '): ' + msg) } catch (e2) {}
+        clearOnce(sid)
+        const hint = enginePath === 'compactNow'
+          ? '\n（命令在轮次之外执行，compactNow 要求会话完全空闲；可先 /mmcompact plan 看计划，或在一轮对话里让模型调 memory_compress_commit）'
+          : ''
+        return { ok: false, text: '✘ 压缩未完成（' + enginePath + '）：' + msg + hint, data: { checks: pending.data.checks } }
+      }
+
+      // 第 6 步：回报（渲染体积按真实产物量，和预算同口径）
+      const rendered = measureRender(pending, langTokens)
+      const keptTurns = pending.seatPlan.seats.filter(s => s.level !== 'dropped').map(s => s.turn)
+      const turnSpan = keptTurns.length
+        ? (keptTurns[0] === keptTurns[keptTurns.length - 1]
+          ? String(keptTurns[0])
+          : keptTurns[0] + '-' + keptTurns[keptTurns.length - 1])
+        : '—'
+      // 展示预算用配置值（displayBudget）；pending.budget 是扣除渲染开销后的分配预算
+      const showBudget = pending.data.budget
+        // 留档：压缩记录写本地缓存目录（供记忆页「轮次总结」与设置页⑨调阅；不进模型上下文）
+        // 失败不影响压缩本身 —— 记录只是副产物
+        let recordPath = ''
+        try {
+          recordPath = await appendCompressRecord(sid, {
+            id: 'cmp-' + Date.now().toString(36),
+            at: new Date().toISOString(),
+            compCount: pending.compCount,
+            turnFrom: keptTurns.length ? keptTurns[0] : 0,
+            turnTo: keptTurns.length ? keptTurns[keptTurns.length - 1] : 0,
+            turnSpan,
+            rawTokens: pending.rawTotal,
+            renderedTokens: rendered.tokens,
+            budget: showBudget,
+            mode: pending.mode,
+            action: pending.plan.action,
+            fullCount: pending.data.fullCount,
+            userOnlyCount: pending.data.userOnlyCount,
+            skeletonCount: pending.data.skeletonCount,
+            droppedCount: pending.data.droppedCount,
+            subagentCount: (function () {
+              const set = new Set()
+              for (const e of pending.entries || []) {
+                for (const a of e.subagents || []) if (a.childId || a.no) set.add(a.childId || a.no)
+                for (const sp of e.spawns || []) if (sp.childId || sp.no) set.add(sp.childId || sp.no)
+              }
+              return set.size
+            })(),
+            marks: pending.data.marks || null,
+            savedTokens: pending.data.savedTokens || 0,
+            engineRange: (result && result.shadowedRange) || null,
+            enginePath,
+            shadowedTokenCount: (result && result.shadowedTokenCount) || 0,
+            compactionId: (result && result.compactionId) || '',
+            via: String((meta && meta.toolContext) || 'tool'),
+            // 压缩前模型预选的结果（谁被 fold / keep / precis）；没跑就是 null
+            modelSelect: selInfo
+              ? {
+                ok: selInfo.ok === true,
+                model: selInfo.model || '',
+                added: selInfo.added || 0,
+                kept: selInfo.kept || 0,
+                stat: selInfo.stat || null,
+                cached: selInfo.cached === true,
+              }
+              : null,
+            markApplied: pending.data.markApplied || null,
+            preview: String(rendered.text || '').slice(0, 800),
+          })
+        } catch (e) { recordPath = '' }
+      const lines = [
+        '【压缩完成】第 ' + pending.compCount + ' 次｜轮次 ' + turnSpan
+          + '｜原 ' + fmtNum(pending.rawTotal) + ' tok → 现 ' + fmtNum(rendered.tokens) + ' tok'
+          + '｜预算 ' + fmtNum(showBudget) + ' 已用 ' + fmtNum(rendered.tokens) + limitNote,
+        '写盘路径 ' + enginePath + (enginePath === 'compactNow' ? '（命令在轮次之外执行：owner=null 的独立压缩事件）' : '（会话内有 open turn）'),
+      ]
+      // 压缩产物里带了哪些子代理：命令输出里点一遍名（不进模型上下文），避免「压完不知道挂过谁」
+      try {
+        const subs = []
+        const seen = new Set()
+        const clip = (s) => (String(s || '').length > 20 ? String(s).slice(0, 20) + '…' : String(s || ''))
+        for (const e of pending.entries || []) {
+          for (const sp of e.spawns || []) {
+            const k = sp.childId || sp.no
+            if (!k || seen.has(k)) continue
+            seen.add(k)
+            subs.push((sp.no || 'S?') + (sp.label ? ' ' + clip(sp.label) : ''))
+          }
+          for (const a of e.subagents || []) {
+            const k = a.childId || a.no
+            if (!k || seen.has(k)) continue
+            seen.add(k)
+            subs.push((a.no || 'S?') + (a.label ? ' ' + clip(a.label) : ''))
+          }
+        }
+        if (subs.length) lines.push('子代理 ' + subs.length + ' 个：' + subs.join('｜'))
+      } catch (e) {}
+      // 实际区间与遮蔽量：CompactionResult 的字段名按实测做兼容读取
+      const rangeHit = (result && result.shadowedRange) || null
+      const seqFrom = rangeHit && typeof rangeHit.start === 'number' ? rangeHit.start : nodes[0]
+      const seqTo = rangeHit && typeof rangeHit.end === 'number' ? rangeHit.end : nodes[Math.max(0, nodes.indexOf(seqFrom))]
+      const shadowedTok = (result && (result.shadowedTokenCount || (rangeHit && rangeHit.tokens))) || 0
+      if (pending.comps.length) {
+        lines.push('⚠ 本次为全量重算（append 待启用）：计划动作 ' + pending.plan.action
+          + '，实际区间 seq ' + seqFrom + '-' + seqTo)
+      }
+      if (rendered.tokens > showBudget) {
+        lines.push('⚠ 渲染体积超出预算：' + fmtNum(rendered.tokens) + ' > ' + fmtNum(showBudget))
+      }
+      const sl = selectLine(selInfo)
+      if (sl) lines.push(sl)
+      // 标记实际生效情况：fold 折成一行、keep 保全文，没生效的要说明原因
+      const ma = pending.data.markApplied || null
+      if (ma && (ma.foldMarked || ma.fold || ma.keep || (ma.keepShort && ma.keepShort.length))) {
+        lines.push('标记生效：fold ' + (ma.foldMarked || ma.fold || 0) + ' 轮折成一行／keep ' + (ma.keep || 0) + ' 轮保全文'
+          + (ma.keepShort && ma.keepShort.length ? '／keep 未生效 ' + ma.keepShort.length + ' 轮（' + ma.keepShort.join(',') + '）' : ''))
+      }
+      try {
+        if (ctx.logger && typeof ctx.logger.info === 'function') {
+          ctx.logger.info(
+            'motion-memory: digest compaction #' + pending.compCount + ' committed; turns ' + turnSpan
+            + '; ' + rendered.tokens + ' tok (raw ' + pending.rawTotal + ', budget ' + showBudget + ')'
+            + '; mode ' + pending.mode + '; engine range ' + seqFrom + '-' + seqTo
+            + '; shadowed ' + shadowedTok + ' tok',
+          )
+        }
+      } catch (e) {}
+
+      // 压缩后的一次性说明：下一轮 pre-step 注入一次（模型据此决定要不要回读旧轮次）
+      try {
+        if (compressNotice.size > 50) compressNotice.clear()
+        compressNotice.set(sid, {
+          at: Date.now(),
+          count: pending.compCount,
+          span: turnSpan,
+          raw: pending.rawTotal,
+          rendered: rendered.tokens,
+        })
+      } catch (e) {}
+      // 一次性覆盖用完即清：否则会在 5 分钟窗口内影响同一会话的下一次（可能是自动）压缩
+      clearOnce(sid)
+      return {
+        ok: true,
+        text: lines.join('\n'),
+        data: {
+          compCount: pending.compCount,
+          turns: turnSpan,
+          rawTokens: pending.rawTotal,
+          renderedTokens: rendered.tokens,
+          budget: showBudget,
+          mode: pending.mode,
+          action: pending.plan.action,
+          enginePath,
+          engineRange: result.shadowedRange,
+          shadowedTokenCount: result.shadowedTokenCount,
+          compactionId: result.compactionId,
+        },
+      }
+    } catch (e) {
+      try { clearOnce(String((meta && meta.session) || '')) } catch (e2) {}
+      return { ok: false, text: '压缩提交失败：' + String((e && e.message) || e) }
+    }
+  }
+  tool('memory_compress_commit', COMPRESS_COMMIT_DESC, {
+    dryRun: { type: 'boolean', description: '默认 true：只预演不写。传 false 才真正写入（需 enabled=true 且 backend=digest）' },
+    model: { type: 'boolean', description: '本次先让模型重排轮次（fold/keep/precis）再压缩；预算紧张、想挤掉已完成轮次时用' },
+    mode: { type: 'string', enum: ['dynamic', 'trunc-dynamic', 'trunc'], description: '本次临时换方案（不改配置）；到上限想更狠时用 trunc' },
+  }, [], memCmdCompressCommit)
+  // ── 12. 斜杠命令（会话输入框 `/` 菜单）：只有 /mmcompact 一条，见 12b ────────────
+  //   宿主 commands 服务不放进 export const inject：它缺失时不该让整个记忆插件挂掉，
+  //   所以用 ctx.inject(['commands']) 延迟挂载（服务就绪才注册；注册在普通 ctx 上＝全局命令）。
+  //   无参＝执行（写盘）｜plan＝只预演｜status＝看生效配置｜model＝模型先重排｜数字＝临时预算。
+  //   命令不改配置：预算/模式仍以设置页为准，数字只影响这一次。
+
+  // 斜杠命令入参解析（/mmcompact 用）：空格分词、顺序无关
+  //   plan/预演 → 只预演      commit/写入 → 真写入
+  //   model/模型 → 压缩前让模型先重排轮次（fold/keep/precis）
+  //   plain/自动 → 这次不问模型（临时覆盖 allowModelCompress）
+  //   trunc / trunc-dynamic / dynamic → 临时换方案（只影响这一次）
+  //   数字 → 临时预算（只影响这一次）
+  function parseCompressArgs(raw, defaultDry) {
+    const txt = String(raw || '').trim()
+    const out = { dryRun: defaultDry !== false }
+    if (!txt) return { args: out }
+    for (const tok of txt.toLowerCase().split(/[\s,，]+/).filter(Boolean)) {
+      if (tok === 'plan' || tok === 'dryrun' || tok === '预演') out.dryRun = true
+      else if (tok === 'commit' || tok === '写入' || tok === '执行') out.dryRun = false
+      else if (tok === 'model' || tok === '模型' || tok === 'ask-model') out.model = true
+      else if (tok === 'plain' || tok === 'auto' || tok === '自动' || tok === 'nomodel') out.noModel = true
+      else if (tok === 'trunc' || tok === 'trunc-dynamic' || tok === 'dynamic') out.mode = tok
+      else if (/^\d{3,7}$/.test(tok)) out.budget = Number(tok)
+      else if (tok === 'status' || tok === '状态') out.status = true
+      else return { error: '不认识的参数：' + tok }
+    }
+    return { args: out }
+  }
+
+  // 命令回报用的配置摘要（只显示在会话的 command 结果节点，不进模型上下文）
+  function compressStatusText(meta) {
+    const pr = compressParams({ provider: meta && meta.modelProvider, model: meta && meta.modelName })
+    return [
+      '【会话压缩配置】' + (pr.enabled ? '已启用' : '未启用（只能预演，commit 会被拒）') + '｜后端 ' + pr.backend,
+      '模式 ' + pr.mode + '｜预算 ' + fmtNum(pr.budget) + ' tok｜全文保底 ' + pr.fullCap + ' 轮'
+        + (pr.window ? '｜窗口配额 ' + fmtNum(pr.window) : ''),
+      '子代理 ' + (pr.includeSubagents ? '收录' : '不收录') + '｜单条 ' + fmtNum(pr.subagentTokens)
+        + ' tok｜总量池 ' + fmtNum(pr.subPoolTokens) + ' tok' + (pr.subagentSkipDone ? '｜跳过只回一句完成' : ''),
+      '到上限 ' + pr.onLimit + '｜手动入口 ' + (pr.manualCommand ? '允许' : '禁用')
+        + '｜自动触发 ' + pr.autoTrigger + '（批次 5 未接）',
+      '轮标题 ' + (pr.turnMarks ? '带「轮次」' : '只留编号') + (pr.turnMarksTime ? '＋时间' : '')
+        + '｜精确引用 ' + (pr.allowPrecis ? '允许' : '禁止'),
+      '模型 ' + (pr.model || '（未取到，按 default 档案）')
+        + '｜模型预选 ' + (pr.allowModelCompress ? '自动（压缩前先重排轮次）' : '关闭（用 /mmcompact model 临时开启）'),
+      '引擎 ' + (function () {
+        try {
+          const f = findCompactionEngine(ctx)
+          if (!f.engine) return '未找到（已 provide：' + ((f.names || []).slice(0, 10).join(', ') || '无') + '）'
+          return '已找到（' + f.via + '）' + (f.engine.__mmDigestBackend === true ? '，已接管' : '，未接管（执行时自动装）')
+        } catch (e) { return '解析失败：' + String((e && e.message) || e) }
+      })(),
+      '用法：/mmcompact（执行）｜ plan＝只预演 ｜ status＝看配置 ｜ commit 同执行',
+      '      model＝模型先重排轮次 ｜ trunc｜trunc-dynamic＝换方案 ｜ 数字＝临时预算',
+    ].join('\n')
+  }
+  // ── 12b. 斜杠命令 /mmcompact（唯一的压缩入口）─────────────────────────
+  //   无参＝真写入；plan＝只预演；status＝看配置；model＝模型先重排；trunc＝换方案；数字＝临时预算。
+  //   命令返回本身就是会话里的一步可见输出，不写进模型上下文。
+  //   （原 /mmcompress 与它功能重复，已合并入这里，不再单独注册。）
+  const MM_COMPACT_CMD = 'mmcompact'
+  function registerCompactCommand() {
+    ctx.inject(['commands'], (cmdCtx) => {
+      const def = {
+        name: MM_COMPACT_CMD,
+        description: '运动记忆插件 · 执行压缩：用本插件的逐轮摘录方案压缩当前会话（结果只显示在会话里，不进上下文）',
+        input: { hint: '留空＝直接执行 ｜ plan＝只预演 ｜ status ｜ model＝模型先重排轮次 ｜ trunc ｜ 数字＝临时预算' },
+        handler: async (invocation) => {
+          try {
+            await ready().catch(() => {})
+            await reloadConfigIfChanged().catch(() => {})
+            const agent = invocation && invocation.agent
+            let sid = ''
+            try { sid = String((agent && (agent.id || (agent.session && agent.session.id))) || '') } catch (e) {}
+            if (!sid) return { kind: 'error', text: '压缩不可用：取不到当前会话 id' }
+            const meta = { session: sid, _execAgent: agent, toolContext: MM_COMPACT_CMD }
+            try {
+              const adm = ctx.get('agentDefaultModel')
+              const sel = adm && typeof adm.currentSelection === 'function' ? adm.currentSelection() : null
+              if (sel) { meta.modelProvider = String(sel.provider || ''); meta.modelName = String(sel.model || '') }
+            } catch (e) {}
+            const parsed = parseCompressArgs(invocation && invocation.rawInput, false)
+            if (parsed.error) return { kind: 'error', text: parsed.error + '\n用法：/mmcompact [plan|status|model|trunc|预算数字]（留空＝直接压缩）' }
+            const args = parsed.args || { dryRun: false }
+            if (args.status) return { kind: 'success', text: compressStatusText(meta) }
+            const r = await memCmdCompressCommit(args, meta)
+            return { kind: r && r.ok ? 'success' : 'error', text: String((r && r.text) || '（无输出）') }
+          } catch (e) {
+            return { kind: 'error', text: '压缩命令执行失败：' + String((e && e.message) || e) }
+          }
+        },
+      }
+      cmdCtx.effect(() => {
+        try {
+          return cmdCtx.commands.register(def)
+        } catch (e) {
+          // 热重载时同名命令可能还没释放：不抛（抛会让整棵插件树挂掉），只记一条警告
+          try { if (ctx.logger && typeof ctx.logger.warn === 'function') ctx.logger.warn('motion-memory: /' + MM_COMPACT_CMD + ' 注册跳过：' + String((e && e.message) || e)) } catch (e2) {}
+          return () => {}
+        }
+      }, 'motion-memory: /' + MM_COMPACT_CMD)
+    })
+  }
+
+  registerCompactCommand()
   // 8. 捡回
 
   // ── 隔离（已拆至 ../motion-memory-modules/isolation.mjs——createIsolation(core) 工厂解构引入）──
@@ -2046,6 +3167,29 @@ export function apply(ctx) {
       const lp = localPairing()
       return { ok: true, checking: true, pairing: lp, text: '正在检查更新…\n' + lp.text }
     },
+        // 压缩记录（本地留档）：sid 缺省时汇总最近 20 个会话文件的记录
+        async compressRecords(args) {
+          await ready().catch(() => {})
+          const sid = String((args && args.sid) || '')
+          const limit = Number((args && args.limit) || 50)
+          const records = await readCompressRecords(sid, limit)
+          return { ok: true, records, dir: compressRecordDir() }
+        },
+        // 压缩引擎解析状态：desktop 的 preset 用 isolate 隔离了 compaction，
+        // 设置页要能看出「找到了但没接管 / 压根没找到」，否则只看到一个「不可用」没法查
+        compressEngine() {
+          try {
+            const f = findCompactionEngine(ctx)
+            return {
+              ok: !!f.engine,
+              via: f.via,
+              patched: !!(f.engine && f.engine.__mmDigestBackend === true),
+              names: (f.names || []).slice(0, 16),
+            }
+          } catch (e) {
+            return { ok: false, via: '', patched: false, names: [], error: String((e && e.message) || e) }
+          }
+        },
     async updateApply() {
       await ready().catch(() => {})
       return applyUpdate()
@@ -2307,7 +3451,99 @@ export function apply(ctx) {
     },
   })
 
+  // ── 压缩后端接入点（批次 3：手动路径 compactNow 真接管）──────────────────
+  // 插件不能 import harness 的类（实测所有 import 只有 node:* 与相对模块），接管方式
+  // 是给单例引擎实例打补丁：引擎内部 regionDependencies() 走 (input, owner, abort) =>
+  // this.summarize(...)，命中实例自有属性，所以实例上的覆盖一定生效（protected 只是
+  // TS 编译期约束）。
+  //
+  // 架构：SummarizationInput 里没有 turn 归属，summarize 无法自己判断消息属于哪一轮。
+  // 所以由 compactNow 外层先算好计划（computePlan），按会话 id 暂存在 pendingBySid，
+  // summarize 直接取用；compactNow 结束（无论成败）在 finally 里清空。
+  //
+  // 只 patch compactNow（手动路径）；compactIfNeeded（自动路径）原样不动 —— 自动路径
+  // 的 summarize 没有 pending，直接转调 origSummarize。
+  // 命令里的一次性覆盖：patch 内部会**重算**计划（summarize 拿不到命令手里的 plan），
+  // 所以命令里算出的 mode / 预算 / marks（含模型预选）要通过这里让 patch 看见，用完即清。
+  const onceBySid = new Map()
+  function setOnce(sid, patch) {
+    const k = String(sid || '')
+    if (!k) return
+    onceBySid.set(k, Object.assign({ at: Date.now() }, patch || {}))
+  }
+  function peekOnce(sid) {
+    const k = String(sid || '')
+    const it = onceBySid.get(k)
+    if (!it) return null
+    if (Date.now() - (it.at || 0) > 300000) { onceBySid.delete(k); return null }
+    return it
+  }
+  function clearOnce(sid) { onceBySid.delete(String(sid || '')) }
+
+  /**
+   * 装压缩后端补丁。
+   * @param {object} ctx
+   * @param {{force?:boolean}} opts force=true 时不看配置里的 backend（命令入口的语义就是「用记忆插件方案」）
+   * @returns {boolean} 是否装上（或本来已装）
+   */
+  function installCompressBackend(ctx, opts) {
+    const force = !!(opts && opts.force)
+    const c = (cfg() && cfg().compress) || {}
+    const rows = Array.isArray(cfg() && cfg().profiles) ? cfg().profiles : []
+    const digestWanted = force
+      || String(c.backend || '') === 'digest'
+      || rows.some(r => r && String(r.backend || '') === 'digest')
+    // force：命令入口自己已经校验过 params.enabled / backend，这里不再用全局配置反驳
+    if (!force && (c.enabled !== true || !digestWanted)) return false
+    // desktop 的 preset 把 compaction 放在 isolate group 里，root 的 ctx.get 拿不到 ——
+    // findCompactionEngine 会沿 registry 的 fiber.provisions 跨 scope 捞。
+    const found = findCompactionEngine(ctx)
+    if (!found.engine) {
+      try {
+        if (ctx.logger && typeof ctx.logger.warn === 'function') {
+          ctx.logger.warn('motion-memory: compaction 服务未找到（已 provide：'
+            + (found.names.length ? found.names.join(', ') : '无') + '）')
+        }
+      } catch (e) {}
+      return false
+    }
+    // 幂等由 installDigestBackend 里的 engine.__mmDigestBackend 负责（套娃 patch 会无限递归）
+    return installDigestBackend({
+      engine: found.engine,
+      logger: ctx.logger,
+      readSessionEvents,
+      readTurnMarks,
+      langTokens: () => (adminCfg() && adminCfg().langTokens) || null,
+      marksFor: (agent) => {
+        const once = peekOnce(agentSidOf(agent))
+        return once && (once.marks instanceof Map) ? once.marks : null
+      },
+      paramsFor: (agent) => {
+        let provider = ''
+        let model = ''
+        try {
+          provider = String((agent && agent.options && agent.options.provider) || '')
+          model = String((agent && agent.options && agent.options.model) || '')
+        } catch (e) {}
+        const base = compressParams({ provider, model })
+        const once = peekOnce(agentSidOf(agent))
+        return once && once.params ? Object.assign({}, base, once.params) : base
+      },
+    })
+  }
+
   ready()
+  // 插件启动末尾装配压缩后端（默认配置未开 → 直接 return，不打补丁）。
+  // 配置是异步读的，所以 ready 前后各试一次（幂等：engine.__mmDigestBackend 挡住重复 patch）。
+  const installCompressBackendSafely = () => {
+    try { installCompressBackend(ctx) } catch (e) {
+      if (ctx.logger && typeof ctx.logger.warn === 'function') {
+        ctx.logger.warn('motion-memory: installCompressBackend failed: ' + String((e && e.message) || e))
+      }
+    }
+  }
+  installCompressBackendSafely()
+  ready().then(installCompressBackendSafely).catch(() => {})
   // 启动后后台执行一次散事件文件合并（并入会话聚合文件；幂等，失败不阻塞）
   Promise.resolve().then(() => { ready().then(() => mergeScatteredTurnEvents()).catch(() => {}) })
   // 自动更新检查：启动后 8 秒检查一次，之后每 12 小时一次（结果缓存，失败静默）

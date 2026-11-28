@@ -1,7 +1,7 @@
 {
-  "updated": "2026-11-03",
-  "current": "0.5.3",
-  "policy": "插件与 DSH 硬配对（DSH 的失败方式是 fail-closed：不是少个功能，而是整棵插件树挂载失败、或整份会话历史打不开）。stable=该组合逐条复核过、可稳定使用；maybe=同一子版本族内的其他版本，可能兼容但未验证；表里没有的插件版本=未收录，无法判断；表里没有的 DSH 版本=不保证。iface=接口世代：只有登记在案的 DSH 版本才参与「放宽更新」——同一世代的插件版本即使没逐条复核本机子版本，也算可更新目标（接口没大变动时，往 iface 里补一个子版本族键如 \"0.1.6\" 即可放宽；不补就是严格只认精确配对）。",
+  "updated": "2026-11-28",
+  "current": "0.6.0",
+  "policy": "判定口径（v0.6.0 起）：以**接口自检**为主、版本号为辅。插件启动/查询状态时会探测自己依赖的接口（tools.register、tools.schemas、ctx.effect、session 事件读取、compaction 引擎、workspaceChanges）——必需项全在位即判「接口自检通过（可运行）」，不再要求版本号精确命中 stable，也不要求跟着升到最新。iface=接口世代（接口面的代际）：同世代的不同子版本只作提示，不阻挡使用与更新。stable=曾经逐条复核过的组合（仅作回退参考）；maybe=同子版本族内的其他版本。只有自检缺必需项、或 iface 世代不同时，才判为不可用并给出缺失清单。",
   "iface": {
     "0.1.7-rc.2": "dsh4",
     "0.1.7": "dsh4",
@@ -13,9 +13,25 @@
     "0.2.0-rc.2": "dsh4",
     "0.2.0": "dsh4",
     "0.2.1-rc.5": "dsh4",
-    "0.2.1": "dsh4"
+    "0.2.1": "dsh4",
+    "0.2.2-rc.5": "dsh4",
+    "0.2.2": "dsh4"
   },
   "entries": [
+    {
+      "plugin": "0.6.0",
+      "stable": [
+        "0.2.1-rc.5"
+      ],
+      "maybe": [
+        "0.2.2-rc.5",
+        "0.2.0-rc.2",
+        "0.2.0",
+        "0.2.1"
+      ],
+      "iface": "dsh4",
+      "note": "同会话上下文处理（0.6 主体新增，与跨会话记忆分开）：① 会话压缩接管——给 DSH 压缩引擎打补丁（compactRegion 处理轮次内 open turn、compactNow 处理命令入口），按轮次切分 + 预算分配生成检查点，失败回落原生摘要；memory_turn_mark 标注意图（fold 折一行 / keep 全文保留 / precis 重述省预算，优先级 keep>precis>fold，子代理用 S 编号），memory_compress_commit 默认 dryRun 只预演（轮次分配 + 体积 + 5 条校验）再写入；三方案 dynamic / trunc-dynamic / trunc；占用率 compress.autoTrigger(默认0.8) 自动触发；/mmcompact 手动命令可带临时预算与方案；可选模型预选（model=true / allowModelCompress）与子代理纳入。② 回溯查询强化——memory_query openTurn 支持多轮多会话一次定位（@1,3,5-8；a@1-3;b@7）、视图档位（:last/:user/:full/:tailN/:stepN/:stepN-M）、轮级视图附【本轮概况】（步数/工具次数/文件改动/工具归属四分）与 keys 参数（stats/only/steps/detail/all + 插件注册的解读 key）。新增第四条插件行 mm-compress（会话压缩设置页）。未新增 DSH 接口依赖，接口面与 v0.5.3 相同故沿用其 0.2.1-rc.5 基准；本机桌面版已升 0.2.2-rc.5，尚未逐条复核，列 maybe。"
+    },
     {
       "plugin": "0.5.3",
       "stable": [

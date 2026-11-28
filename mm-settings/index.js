@@ -188,6 +188,30 @@ export function apply(ctx) {
         concurrency: 0, singleFileTokens: 2048, recallDepth: 1,
         outputTokens: 1024, extraJson: null, dailyBudget: 0,
       },
+      // 会话压缩 + 模型档案（设置页「会话压缩」那一页写的段）。放这里是为了
+      // 文件不存在时 UI 与运行时拿到同一份默认值（与 core.mjs defaultConfig 同步）。
+      compress: {
+        enabled: true,
+        backend: 'native',
+        autoTrigger: '0.8',
+        manualCommand: true,
+        budget: 15000,
+        hintTokens: 1200,
+        turnMarks: true,
+        turnMarksTime: false,
+        onLimit: 'ask',
+        mode: 'dynamic',
+        retainTokens: 0,
+        fullCap: 5,
+        window: 0,
+        subagentTokens: 150,
+        subPoolTokens: 1500,
+        includeSubagents: true,
+        subagentSkipDone: false,
+        allowModelCompress: false,
+      },
+      profiles: [{ id: 'default', type: '默认配置', models: [] }],
+      confirmPrefs: {},
     }
   }
   // 候选 config 路径：优先 profile 固定位（与运行时一致），其次会话 cwd /
@@ -1260,7 +1284,16 @@ export function apply(ctx) {
             }
           } catch (e) {}
         }
-        const tResult = { items: pageOut, total, hasMore: pLim > 0 && (pOff + pageOut.length) < total, nextOffset: pOff + pageOut.length, turnRange: rangeSid && rangeMin ? { min: rangeMin, max: rangeMax } : null, trackMetaMap }
+        // 压缩记录（本地留档）：与轮次同屏显示，便于对照「哪次压缩覆盖了哪些轮」
+        let compressRecords = []
+        try {
+          const api = ctx.motionMemoryApi
+          if (api && typeof api.compressRecords === 'function' && normSid) {
+            const cr = await api.compressRecords({ sid: normSid, limit: 100 })
+            if (cr && Array.isArray(cr.records)) compressRecords = cr.records
+          }
+        } catch (e) {}
+        const tResult = { items: pageOut, total, hasMore: pLim > 0 && (pOff + pageOut.length) < total, nextOffset: pOff + pageOut.length, turnRange: rangeSid && rangeMin ? { min: rangeMin, max: rangeMax } : null, trackMetaMap, compressRecords }
         state.mmCache = state.mmCache || {}
         state.mmCache[tKey] = { at: Date.now(), data: tResult }
         return { ok: true, ...tResult }

@@ -32,7 +32,7 @@ export function safeRel(base, rel) {
 }
 
 export function createUpdate(core, deps) {
-  const { execFileCb, createHash } = deps || {}
+  const { execFileCb, createHash, probeIface } = deps || {}
   const {
     state, ctx, p, pluginGitDir, pluginDir, readJsonFileNative, parseRemoteJson,
     nativeWriteAllowed, cfg, nowIso, dshHome, dshProfile,
@@ -92,7 +92,11 @@ export function createUpdate(core, deps) {
     const table = loadCompatTable(dir)
     const plugin = pluginVersionOf(dir) || '?'
     const dsh = curDsh()
-    const r = evaluatePairing(table, plugin, dsh.version)
+    // 接口自检：把「实际探测到的能力」作为判定依据，版本号只用于显示。
+    // 探测失败（非插件 ctx 环境，如脚本里调用）就退回纯版本判定，不影响可用性。
+    let probe = null
+    try { if (typeof probeIface === 'function') probe = probeIface() } catch (e) { probe = null }
+    const r = evaluatePairing(table, plugin, dsh.version, probe)
     const policy = curPolicy()
     // 更新目标 = 策略允许范围内、适配本机 DSH 的最高插件版本
     const target = updateTarget(table, dsh.version, policy)
@@ -100,8 +104,15 @@ export function createUpdate(core, deps) {
     if (target && target.version === plugin) lines[0] += ' · 已是最新'
     else if (target && cmpVer(target.version, plugin) > 0) lines[0] += ' · 可更新至 v' + target.version + (target.level === 'exact' ? '' : '（' + target.label + '）')
     else lines[0] += ' · 无适配本机的可更新版本'
+    // 自检明细只在有缺项时展开：全通过时一行不占地方
+    const ps = r.probe
+    if (ps) {
+      if (ps.failed && ps.failed.length) lines.push('接口自检 ' + ps.text + ' · 缺失（必需）：' + ps.failed.join('、'))
+      else if (ps.warned && ps.warned.length) lines.push('接口自检 ' + ps.text + ' · 缺项（可选，对应功能会降级）：' + ps.warned.join('、'))
+    }
     return {
       plugin, dsh: dsh.version, dshVersion: dsh.version, dshSource: dsh.source || '', status: r.status, label: r.label,
+      probe: ps || null,
       policy, policyLabel: policyLabel(policy),
       latestStable: target ? target.version : '', target,
       text: lines.join('\n'),

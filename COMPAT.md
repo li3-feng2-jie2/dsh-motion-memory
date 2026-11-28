@@ -2,14 +2,27 @@
 
 > 从 README 剥离独立成文（v0.5.0 起）。机器可读的同一份表是仓库根目录的 **`compat.json`** —— 插件随版本发布它、并读它做配对判定与更新范围判定。
 
-## 为什么是硬配对
+## 判定口径（v0.6.0 起）：接口自检优先，不看版本号对不对得上
 
-DSH 的失败方式是 **fail-closed**：版本不匹配时不是"少个功能"，而可能是**整棵插件树挂载失败**、或**整份会话历史打不开**。所以版本号对不上就当作不配对，不要"差不多能用"。
+**能不能跑，看接口在不在。**
 
-## 适配表
+插件在启动和 `memory cmd=status` 时会探测自己依赖的接口（`tools.register`、`tools.schemas`、`ctx.effect`、session 事件读取、compaction 引擎、`workspaceChanges.summary`）：
 
-| 插件版本 | 精确配对（stable，已逐条复核） | 同族可能兼容（maybe，未验证） |
+| 探测结果 | 判定 | 后果 |
 |---|---|---|
+| 必需项全在位 | **接口自检通过（可运行）** | 正常使用，**即使这个 DSH 版本没在适配表里** |
+| 缺必需项 | 不可用 | `status` 列出缺了哪条，先别装/先修 |
+| 只缺可选项（压缩引擎、`workspaceChanges`） | 可运行 + 警告 | 对应功能降级，插件本体不受影响 |
+
+版本号从此**只用于显示和回退参考**。官方桌面版接口已进入稳定期，同世代的子版本之间通常只差内部实现，没必要逐版本复核，也不要求用户跟到最新。
+
+> 历史背景：DSH 0.1.x 时期确实是**硬配对**——版本不匹配不是"少个功能"，而是整棵插件树挂载失败或整份会话历史打不开（fail-closed）。那也是这套适配表存在的原因。0.2.x 之后接口面稳定下来，判定主据才从"版本号"换成"接口在不在"。
+
+## 适配表（回退参考，不再是准入条件）
+
+| 插件版本 | 曾经逐条复核过（stable） | 同族其他版本（maybe） |
+|---|---|---|
+| **v0.6.0** | **DSH 0.2.1-rc.5**（沿用 v0.5.3 基准） | DSH 0.2.2-rc.5、其他 0.2.1-* / 0.2.0-* |
 | **v0.5.3** | **DSH 0.2.1-rc.5**（桌面版） | 其他 0.2.1-*、0.2.0-* |
 | v0.5.1 | DSH 0.2.0-rc.2 | 其他 0.2.0-* |
 | v0.5.0 | DSH 0.1.6-alpha.2、DSH 0.1.5-rc.1 | 其他 0.1.6-*、其他 0.1.5-* |
@@ -20,10 +33,21 @@ DSH 的失败方式是 **fail-closed**：版本不匹配时不是"少个功能"�
 
 **关于 DSH 0.1.7 / 0.2.0 系列**：v0.5.0 起发布面已包含 0.1.7 适配层（`defineTool` / `createUserMessage` 改本地实现、`tools.register` 包进 `ctx.effect`），并把插件行名改为「**主行包根裸包名 + 包内子包相对路径**」；v0.5.1 在 **DSH 0.2.0-rc.2** 上逐项实测通过（`memory` / `memory_query` / `memory_add` 可用、界面半正常进客户端插件表、设置页「运动记忆」与会话「用户画像」页签可见）。
 
-- **DSH 0.2.1-rc.5**：v0.5.3 的精确配对（桌面版实测基准：`memory` / `memory_query` / `memory_add` 可用，设置页「运动记忆」与会话「用户画像」页签正常）；
-- **DSH 0.2.0-rc.2**：v0.5.1 的精确配对；v0.5.3 与它同接口世代（`iface=dsh4`），按默认 `epoch` 策略仍可更新，但**未逐条复核**；
-- **DSH 0.1.7 系列**：行名形态与 v0.5.0 相同，但**本次未复核**，装前请自行跑一遍 `memory cmd=status` 并确认三个页签；
-- **DSH 0.1.6 及更早**：请按 v0.5.0 行登记的复核基准（0.1.6-alpha.2 / 0.1.5-rc.1），不要直接套用 v0.5.1 的结论。
+- **DSH 0.2.1-rc.5**：v0.5.3 的实测基准（`memory` / `memory_query` / `memory_add` 可用，设置页「运动记忆」与会话「用户画像」页签正常）；
+- **DSH 0.2.2-rc.5**：本机桌面版当前版本（`D:\桌面版dsh\resources\runtime\primary-runtime\runtime.json` 的 `desktopVersion`）。已登记进 `compat.json` 的 `iface`（`dsh4`，与 0.2.1 同世代），判定走「接口自检 / 同世代」，不再要求逐条复核；
+- **DSH 0.2.0-rc.2**：v0.5.1 的实测基准；与 0.2.1 同世代（`dsh4`）；
+- **DSH 0.1.7 系列**：行名形态与 v0.5.0 相同；属于旧世代，装前建议先跑 `memory cmd=status` 看接口自检结果；
+- **DSH 0.1.6 及更早**：接口已换代（`dsh3` / `dsh2`），与 0.6.0 不同世代，自检会缺项，请按 v0.5.0 行的基准处理。
+
+## 什么时候才需要发新版
+
+只有三类变动值得占用一个版本号：
+
+1. **DSH 新版本适配修复** —— 接口面变了（自检从通过变缺失）；
+2. **新功能**；
+3. **性能优化 / 行为变更**。
+
+接口没变、只改了措辞或内部重构，不必发版；也不要求用户跟到最新——**只要自检通过，用旧版同样算可用**。
 
 ## compat.json 字段
 
@@ -40,17 +64,17 @@ DSH 的失败方式是 **fail-closed**：版本不匹配时不是"少个功能"�
 
 | 取值 | 含义 |
 |---|---|
-| `exact` | 只认精确配对 |
-| `epoch`（默认） | 精确配对 + 同接口世代 |
-| `family` | 再放宽到同子版本族 |
+| `exact` | 只认已复核版本（最严，自检通过也不算） |
+| `epoch`（默认） | 已复核 + 接口自检通过 / 同接口世代 |
+| `family` | 再加同子版本族（最宽） |
 
 放宽只改 `compat.json`（往 `iface` 补一个键即可），**不用改代码**。
 
-## 插件会自己报配对情况
+## 插件会自己报判定结果
 
 - 设置页 →「运动记忆」→「版本与更新」
-- `memory cmd=status`（【版本配对】段）
-- `memory cmd=update`（检查更新时一并给出"新版本适配哪个 DSH 版本"）
+- `memory cmd=status`（【版本配对】段；有缺项时才展开「接口自检」明细，全通过不占行）
+- `memory cmd=update`（检查更新时一并给出"新版本为什么可用/不可用"）
 
 ## 怎么确认本机 DSH 版本
 
@@ -59,13 +83,17 @@ DSH 的失败方式是 **fail-closed**：版本不匹配时不是"少个功能"�
 1. 环境变量 `DSH_VERSION`（最高优先，可手工指定）；
 2. **运行时线索**：插件目录、`cwd`、`process.argv[1]`、`process.execArgv` 里的 `--import file://…`（tsx 等加载器路径）逐级上溯 —— 先找 `<dir>/node_modules/@deepseek-ai/dsh/package.json`，再找源码树根 `<dir>/package.json`（包名接受 `@deepseek-ai/dsh` **或** `@deepseek-ai/dsh-root`）；
 3. 兜底：`<DSH_HOME>/profiles/<profile>/node_modules/@deepseek-ai/dsh`，其次 `<DSH_HOME>/profiles/node_modules/@deepseek-ai/dsh`；
-4. **桌面版（Electron）**：DSH 核心在 `resources/app.asar` 里 —— 磁盘上既没有 `node_modules/@deepseek-ai/dsh`、也没有源码树，v0.5.2 起直接解析 asar 包头，读出 `@deepseek-ai/dsh-desktop` 的 `version`（本次实测得到 `0.2.1-rc.5`）。旧版在桌面版上会一直报「未探测到 DSH 版本」，连带更新范围门永远不开。
+4. **桌面版（Electron）**：DSH 核心在 `resources/app.asar` 里 —— 磁盘上既没有 `node_modules/@deepseek-ai/dsh`、也没有源码树，v0.5.2 起直接解析 asar 包头，读出 `@deepseek-ai/dsh-desktop` 的 `version`。旧版在桌面版上会一直报「未探测到 DSH 版本」，连带更新范围门永远不开。
+
+> **桌面版版本的两个来源，别读错**：安装目录 `<安装路径>\resources\runtime\primary-runtime\runtime.json` 的 `desktopVersion` 是当前值（本次实测 `0.2.2-rc.5`）；`<DSH_HOME>\dsh-runtimes\dsh-primary-runtime\runtime.json` 可能还是**升级前**的旧值（本次是 `0.2.1-rc.5`），不能拿它判版本。
 
 > **为什么强调这一点**：升级 DSH 后常常残留旧依赖树（例如 `profiles/node_modules` 还指向上一代的 0.1.6）。v0.5.0 之前，探测会先命中那棵旧树，把本机版本认成旧版（于是显示"精确配对"却是错的）。现在运行时线索优先，并且把源码树根的 `@deepseek-ai/dsh-root` 包名纳入判定。升级 DSH 后建议顺手清理这类残留树。
 
 ## 升级 DSH 前的检查清单
 
 1. 备份：`~/.dsh/运动记忆`、`~/.dsh/sessions`、profile 的 `motion-memory.config.json`；
-2. 确认新 DSH 版本在本表里有精确配对（或在 `iface` 里登记过、且你接受"同世代未逐条复核"的风险）；
-3. 升级后跑一遍：`memory cmd=status`（看【版本配对】是否指到新版本）、`memory cmd=update`、设置页三个页签是否正常；
-4. 出问题先按本表退回到精确配对的 DSH 版本；插件侧问题请带 `memory cmd=status` 输出提 issue。
+2. **升级后第一件事**：跑 `memory cmd=status` 看接口自检结果 —— 必需项都在就不用管版本号；
+3. 再跑一遍 `memory cmd=update`、看设置页三个页签（运动记忆 / 用户画像 / 会话压缩）是否正常；
+4. 出问题先按本表把 DSH 退回到曾经实测过的版本；插件侧问题请带 `memory cmd=status` 输出提 issue。
+
+> 自检缺项说明接口面变了（换世代），这时才需要等插件发适配修复，而不是换 DSH 版本号去凑。

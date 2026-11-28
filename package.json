@@ -1,13 +1,25 @@
 {
   "name": "dsh-motion-memory",
-  "version": "0.5.3",
-  "description": "运动记忆 Motion Memory — DeepSeek Harness 本地记忆管理插件：对话跟踪 + 周期总结，会话沉淀为可溯源的本地记忆文档。",
+  "version": "0.6.0",
+  "description": "运动记忆 Motion Memory — DeepSeek Harness 本地记忆管理插件：跨会话记忆（对话跟踪 + 周期总结 + 可溯源沉淀）与同会话上下文处理（会话压缩 + 回溯查询）。",
   "type": "module",
   "main": "motion-memory.js",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "motion-memory",
+    "memory",
+    "plugin",
+    "context-compression"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
   "files": [
     "motion-memory.js",
     "mm-settings",
     "mm-profile",
+    "mm-compress",
     "motion-memory-modules",
     "locale",
     "cordis.patch.yml",
@@ -21,6 +33,11 @@
     "type": "git",
     "url": "https://github.com/li3-feng2-jie2/dsh-motion-memory"
   },
+  "homepage": "https://github.com/li3-feng2-jie2/dsh-motion-memory#readme",
+  "bugs": {
+    "url": "https://github.com/li3-feng2-jie2/dsh-motion-memory/issues"
+  },
+  "author": "li3-feng2-jie2",
   "license": "MIT",
   "dsh": {
     "bundle": {

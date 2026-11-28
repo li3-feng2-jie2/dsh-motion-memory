@@ -120,10 +120,36 @@ export function ifaceOf(table, dshVersion) {
 // ── 配对判定（纯函数）───────────────────────────────────────────────────
 // 返回 { status, plugin, dsh, entry, label, advice }
 //   status: stable | maybe | unsupported | unlisted | unknown-dsh | no-table
-export function evaluatePairing(table, pluginVersion, dshVersion) {
+// ── 接口自检（能力探测）─────────────────────────────────────────────────
+// 目的：让「能不能跑」由**实际探测到的接口**决定，而不是由版本号是否被逐条复核决定。
+// 桌面版接口进入稳定期后，同世代的子版本之间通常只差内部实现；只要插件依赖的这些
+// 服务/方法都在位，就按「可运行」处理，不再要求版本号精确命中 stable。
+//
+// 入参由主文件运行时收集（需要 ctx），本模块保持纯函数：
+//   { checks: [{ name, ok, required? }], at?: 'ISO' }
+// required !== false 的项缺失 → 判定为不可运行；required: false 的项缺失 → 只记警告
+// （例如压缩引擎、workspaceChanges 属于「少了某功能」而不是「插件跑不起来」）。
+export function probeSummary(probe) {
+  const checks = (probe && Array.isArray(probe.checks)) ? probe.checks : []
+  const hard = checks.filter(c => c && c.ok !== true && c.required !== false)
+  const soft = checks.filter(c => c && c.ok !== true && c.required === false)
+  const passed = checks.length - hard.length - soft.length
+  return {
+    total: checks.length,
+    passed,
+    failed: hard.map(c => (c && c.name) || '未知'),
+    warned: soft.map(c => (c && c.name) || '未知'),
+    ok: checks.length > 0 && hard.length === 0,
+    text: checks.length ? passed + '/' + checks.length : '未探测',
+  }
+}
+
+export function evaluatePairing(table, pluginVersion, dshVersion, probe) {
   const plugin = normVer(pluginVersion)
   const dsh = normVer(dshVersion)
   const base = { plugin, dsh, entry: null }
+  const ps = probeSummary(probe)
+  base.probe = ps
   if (!dsh) {
     return Object.assign(base, {
       status: 'unknown-dsh',
@@ -152,18 +178,41 @@ export function evaluatePairing(table, pluginVersion, dshVersion) {
   if (stable.indexOf(dsh) >= 0) {
     return Object.assign(base, {
       status: 'stable',
-        label: '精确配对',
-        advice: '',
+        label: '精确配对' + (ps.failed.length ? '（接口自检 ' + ps.text + '）' : ''),
+        advice: ps.failed.length ? '接口自检缺失：' + ps.failed.join('、') : '',
     })
   }
-  // 接口世代相同 → 允许放宽（接口没大变动，只是没逐条复核本机这个子版本）
+  // 接口自检通过 → 按可运行处理：证据比「版本号在表里」更直接，
+  // 因此排在 iface 之前；不要求版本号精确命中，也不要求是最新版。
+  if (ps.ok) {
+    const soft = (ps.warned && ps.warned.length)
+      ? '，' + ps.warned.length + ' 项功能降级'
+      : ''
+    return Object.assign(base, {
+      status: 'tested',
+        label: '接口自检通过（' + ps.text + '，可运行' + soft + '）',
+        advice: (ps.warned && ps.warned.length)
+          ? '以下可选项缺失，对应功能不可用（插件本体正常）：' + ps.warned.join('、')
+          : '',
+    })
+  }
+  // 接口世代相同 → 允许放宽（接口面没变，只是本机子版本没单独登记）
   const myIface = ifaceOf(table, dsh)
   const itsIface = entry.iface ? String(entry.iface) : ''
   if (myIface && itsIface && myIface === itsIface) {
+    // 必需项缺失时不能因为"世代相同"就说可运行——那正是接口面变了的信号
+    if (ps.failed.length) {
+      return Object.assign(base, {
+        status: 'broken',
+          label: '同世代，但自检缺必需项',
+          advice: '缺失：' + ps.failed.join('、') + '；先修接口，或回退到 '
+            + (stable.join('/') || '（无）') + '。',
+      })
+    }
     return Object.assign(base, {
       status: 'epoch',
-        label: '同接口世代（未复核本机子版本）',
-        advice: '接口世代相同，但本机子版本未复核；出问题先退回 ' + (stable.join('/') || '（无）') + '。',
+        label: '接口世代相同（可运行）',
+        advice: '',
     })
   }
   const fam = familyOf(dsh)
@@ -210,7 +259,9 @@ export function normPolicy(policy) {
 }
 export function policyLabel(policy) {
   const p = normPolicy(policy)
-  return p === 'exact' ? '只认精确配对' : p === 'family' ? '精确配对 + 同世代 + 同族' : '精确配对 + 同接口世代'
+  return p === 'exact' ? '只认已复核版本（最严）'
+    : p === 'family' ? '已复核 + 同世代 + 同族（最宽）'
+      : '已复核 + 接口自检 / 同世代（默认）'
 }
 export function levelLabel(level) {
   return level === 'exact' ? '精确配对'
@@ -219,10 +270,14 @@ export function levelLabel(level) {
         : '不在可更新范围'
 }
 // 某版本在策略下可不可作为更新目标 → '' | 'exact' | 'epoch' | 'family'
-export function pairingLevel(table, pluginVersion, dshVersion, policy) {
+export function pairingLevel(table, pluginVersion, dshVersion, policy, probe) {
   const pol = normPolicy(policy)
-  const r = evaluatePairing(table, pluginVersion, dshVersion)
-  const level = r.status === 'stable' ? 'exact' : r.status === 'epoch' ? 'epoch' : r.status === 'maybe' ? 'family' : ''
+  const r = evaluatePairing(table, pluginVersion, dshVersion, probe)
+  // 'tested'（接口自检全通过）与 'epoch'（同接口世代）都归入 epoch 级放宽：
+  // 证据强度不同，但对「能不能装」的结论一致——不要求版本号精确命中 stable。
+  const level = r.status === 'stable' ? 'exact'
+    : (r.status === 'epoch' || r.status === 'tested') ? 'epoch'
+      : r.status === 'maybe' ? 'family' : ''
   if (!level) return ''
   if (pol === 'exact' && level !== 'exact') return ''
   if (pol === 'epoch' && level === 'family') return ''
