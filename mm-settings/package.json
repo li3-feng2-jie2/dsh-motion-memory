@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "main": "index.js",
-  "description": "运动记忆·设置页（Host 提供 /mmsettings channel，Client 注册设置面板）",
+  "description": "运动记忆 · 设置页（上下文压缩 / 会话查询 / 记忆与用户画像 / 版本与更新）",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

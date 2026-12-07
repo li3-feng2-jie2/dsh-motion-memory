@@ -29,8 +29,9 @@ export function createQuery(core, deps) {
   const {
     resolveModelConfig, expandLinks, readTurnUserTextRetry, readAgentActive,
     activeIndexPath, touchActive, logQuery, recentQueries, readTurnRef, readSubagentMap,
-      recordModelText, searchAllMemories, semanticHits, appendTurnUsage,
-    } = deps || {}
+    recordModelText, searchAllMemories, semanticHits, appendTurnUsage,
+    listSessions, listTurns, resolveAlias,
+  } = deps || {}
 
   async function memCmdQuery(args, meta) {
   async function deepQueryEnhance(meta, baseText, titles) {
@@ -130,6 +131,19 @@ export function createQuery(core, deps) {
       await logQuery(meta.session, '智能体记忆概览', null)
       return { ok: true, text: lines.join('\n'), data: { agents: keys } }
     }
+    // ①-0 最近会话（按智能体分组、时间倒序，零模型）
+    if (args.sessions) {
+      if (typeof listSessions !== 'function') return { ok: false, text: '会话索引不可用（session-index 未注入）' }
+      const text = await listSessions({
+        days: args.days === undefined ? 7 : args.days,
+        agent: args.agent || '',
+        page: args.page || 1,
+        limit: args.limit || 20,
+        caller: (meta && meta.session) || '',
+      })
+      await logQuery(meta.session, '最近会话', null)
+      return { ok: true, text, data: { mode: 'sessions' } }
+    }
     // ① 轮次定位阅读（openTurn）：支持单轮/多轮/多会话与轻量视图（:user / :last / :tailN）
     if (args.openTurn) {
       const rawRef = String(args.openTurn)
@@ -138,6 +152,13 @@ export function createQuery(core, deps) {
       const curSid = (meta && meta.session) || ''
       if (atShort && !curSid) return { ok: false, text: '当前会话不可用' }
       let ref = atShort ? expandAtSession(rawRef, curSid) : rawRef
+      // 血统别名：parent / ^ 上一级，root 顶层；可带 @轮次:视图（parent@12:full）
+      const mAlias = /^\s*(parent|\^|root)(@.*)?$/i.exec(String(ref).trim())
+      if (mAlias && typeof resolveAlias === 'function') {
+        const tgt = resolveAlias(mAlias[1], curSid)
+        if (!tgt) return { ok: false, text: '当前会话没有上级（parent/root 不可用）' }
+        ref = tgt + (mAlias[2] || '')
+      }
       // `S1@5:last` / `sub:S1@5`：子代理编号 → childId（编号见压缩产物的子代理名录）。
       // 子代理会话在 sessions 下的目录名就是裸 childId，替换后 readTurnRef 直接读它自己的轮次。
       if (/(^|[;\n])[ \t]*(?:sub:)?S\d+@/i.test(ref)) {
@@ -145,6 +166,16 @@ export function createQuery(core, deps) {
           const subMap = readSubagentMap ? await readSubagentMap(curSid) : null
           if (subMap && Object.keys(subMap).length) ref = expandSubRef(ref, subMap)
         } catch (e) {}
+      }
+      // 只给会话 id（或当前会话 `@`）→ 最近轮次列表：24h 内优先、倒序、分页
+      const mRecent = /^\s*([^@;\s]+)@?\s*$/.exec(String(ref))
+      if (mRecent && typeof listTurns === 'function') {
+        const rsid = mRecent[1]
+        if (/^session-/.test(rsid) || /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(rsid)) {
+          const text = await listTurns(rsid, { page: args.page || 1, per: args.turns || 30 })
+          await logQuery(meta.session, '最近轮次 ' + rsid, null)
+          return { ok: true, text, data: { mode: 'recentTurns', sid: rsid } }
+        }
       }
       // v0.5.5：默认视图 = 用户 + 末尾步（与 `:last` 同一档），不再把整轮回答全倒出来；
       // 想读原文必须显式写 `:full` / `:stepN` / `:tailN`。这一层改写只影响 openTurn。

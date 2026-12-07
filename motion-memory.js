@@ -125,6 +125,8 @@ import { installDigestBackend, surfaceNodesOf, findCompactionEngine, agentSidOf,
 import { createMemFiles } from './motion-memory-modules/mem-files.mjs'
 // 会话日志状态化读取模块（拆分，B 档）：帧级增量读取/事件读取/标题读取工厂（依赖注入）
 import { createSessionLogReader } from './motion-memory-modules/session-log.mjs'
+// 会话/轮次导航（只读）：最近会话按智能体分组 + 最近轮次倒序分页（复用 buildTurnIndex）
+import { createSessionIndex } from './motion-memory-modules/session-index.mjs'
 // 核心运行时模块（拆分，C 档）：state/paths/fs/归属/查找/配置 共享基础设施（依赖注入）
 import { createCore, CONFIG_KEYS } from './motion-memory-modules/core.mjs'
 // 隔离域模块（拆分，C 档）：记忆隔离快照/回滚/解除（依赖注入）
@@ -179,6 +181,12 @@ export function apply(ctx) {
     readSessionEventsFirstFrames, readSessionTitleFromLog, buildSessionRef,
     sessionLastTurnInfo,
   } = createSessionLogReader({ p, state, ctx })
+  // 会话/轮次导航（只读，零模型）：列表只 stat 日志 + 解析早期帧，不改任何存储
+  const sessionIndex = createSessionIndex({
+    readSessionLogFrames, readSessionTitleFromLog, sessionLastTurnInfo,
+    resolveOwner: (sid) => ownerKeyOfAsync(sid),
+    presetLabel: (k) => core.presetOwnerLabel(k),
+  })
   // 注入 session-log 的限帧读取（sessionPresetOfAsync 兜底用）
   setReaderFirstFrames(readSessionEventsFirstFrames)
   // 轮次标记域依赖：倒查 readTurnMarks 与 precis 校验共用会话日志读取 + token 估算
@@ -549,6 +557,8 @@ export function apply(ctx) {
     resolveModelConfig, expandLinks, readTurnUserTextRetry, readAgentActive,
     activeIndexPath, touchActive, logQuery, recentQueries, readTurnRef, readSubagentMap,
     recordModelText, searchAllMemories, semanticHits, appendTurnUsage,
+    listSessions: sessionIndex.listSessions, listTurns: sessionIndex.listTurns,
+    resolveAlias: sessionIndex.resolveAlias,
   })
   const { memCmdQuery, memCmdRecallPast, memCmdRestore, memCmdHistory } = query
   // 后置注入：admin 溢出重建需 track 函数（运行时才用，避免工厂创建期循环依赖）
@@ -1680,6 +1690,22 @@ export function apply(ctx) {
         await reloadConfigIfChanged().catch(() => {})  // 方案B：工具调用前热重载配置
         const agent = exec && exec.agent
         const session = (agent && (agent.id || (agent.session && agent.session.id))) || ''
+        // 子代理只读：写类工具一律拒绝，避免往主智能体记忆里掺沙子
+        if (name === 'memory_add' || name === 'memory_turn_mark' || name === 'memory_compress_commit') {
+          let sub = false
+          try {
+            const h = agent && agent.session && agent.session.header
+            if (h) sub = h.origin === 'subagent' || !!h.parentSession
+          } catch (e) {}
+          if (!sub && session) {
+            try {
+              const f = readSessionLogFrames(session)
+              const h2 = f && f.header
+              if (h2) sub = h2.origin === 'subagent' || !!h2.parentSession
+            } catch (e) {}
+          }
+          if (sub) return { ok: false, text: '子代理不写记忆：请把结论回报给上级，由上级统一写入' }
+        }
         setSessionCwd(cwdOf(agent, session))
         maybeMigrate().catch(() => {})
         const turn = (session && state.currentTurn.get(session)) || 0
@@ -1717,10 +1743,10 @@ export function apply(ctx) {
   //      → 有模型则总结合并输出；无模型原样返回；模型报错正常返回+报错信息
   // 1. 查询（普通查询 = 纯文件读取：活跃 + 必要 + 重要/周期关键词 + 最近事件。不调模型）
   // 深度增强（调模型整合）仅 enhance=true 时触发，默认关
-  tool('memory_query', '运动记忆·查询/回忆：开工总览（默认：必要+当前活跃+索引+最近事件）；keyword=匹配记忆标题列表；open=阅读指定标题（关联展开+历史记录）；openTurn=按轮次定位对话（会话id@轮次[:step|:tailN|:user|:last]，支持 1,3,5-8 多轮与分号多会话，:user 只看用户最省）；recent=最近事件条数；enhance=true 深度增强。跨智能体查询流程：① 先 agents=true 列出所有可用智能体概览（显示 id+DSH 显示名，如 preset:cordis（创造模式），及各自重要/事件/周期记忆量）→ ② 再 ownerKey=preset:xxx（概览中的 id）配合 keyword=词 / open=标题 / recent=n 定向查询该智能体的关键词、周期、事件记忆文件；ownerKey=all 查询所有智能体。纯文件读取不调模型（enhance 除外）。', {
+  tool('memory_query', '运动记忆·查询/回忆：开工总览（默认：必要+当前活跃+索引+最近事件）；keyword=匹配记忆标题列表；open=阅读指定标题（关联展开+历史记录）；openTurn=按轮次定位对话（会话id@轮次[:step|:tailN|:user|:last]，支持 1,3,5-8 多轮与分号多会话，:user 只看用户最省）；recent=最近事件条数；enhance=true 深度增强。跨智能体查询流程：① 先 agents=true 列出所有可用智能体概览（显示 id+DSH 显示名，如 preset:cordis（创造模式），及各自重要/事件/周期记忆量）→ ② 再 ownerKey=preset:xxx（概览中的 id）配合 keyword=词 / open=标题 / recent=n 定向查询该智能体的关键词、周期、事件记忆文件；ownerKey=all 查询所有智能体。纯文件读取不调模型（enhance 除外）。sessions=true 列最近会话（按智能体分组、时间倒序，可用 days/agent/page/limit 收窄）；openTurn 只给会话 id（或 @）时列该会话最近轮次（24h 内优先、倒序、turns 每页）。', {
     keyword: { type: 'string', description: '匹配词：列出重要/周期记忆标题中包含该词（或内容包含）的条目' },
     open: { type: 'string', description: '阅读指定标题的记忆文件（展开关联+历史记录）' },
-    openTurn: { type: 'string', description: '按轮次定位历史对话（低开销，不必全读原文）：会话id@轮次（整轮）；会话id@轮次:stepN|:stepN-M（步数段）；会话id@轮次:tailN（用户要求+末尾N步）；会话id@轮次:user（只看用户说了什么，最省）；会话id@轮次:last（用户要求+模型末步输出）。多值：会话id@1,3,5-8（逗号/区间）；多会话：会话a@1-3; 会话b@7,9（分号分隔，可各自带视图后缀）。被压缩过的轮次会自动附「第 n 次压缩 · 轮次 a-b」索引（只给编号，不给摘要正文）；子代理用 S 编号（与压缩产物「子代理名录」同号）：S3@1-40:last = 第 3 个子代理的全程摘录，sub:S3@5 = 它的第 5 轮' },
+    openTurn: { type: 'string', description: '按轮次定位历史对话（低开销，不必全读原文）：会话id@轮次（整轮）；会话id@轮次:stepN|:stepN-M（步数段）；会话id@轮次:tailN（用户要求+末尾N步）；会话id@轮次:user（只看用户说了什么，最省）；会话id@轮次:last（用户要求+模型末步输出）。多值：会话id@1,3,5-8（逗号/区间）；多会话：会话a@1-3; 会话b@7,9（分号分隔，可各自带视图后缀）。被压缩过的轮次会自动附「第 n 次压缩 · 轮次 a-b」索引（只给编号，不给摘要正文）；子代理用 S 编号（与压缩产物「子代理名录」同号）：S3@1-40:last = 第 3 个子代理的全程摘录，sub:S3@5 = 它的第 5 轮。会话段还可写 parent / ^（上一级会话）或 root（顶层会话），如 parent@12:full、root@last' },
         keys: { type: 'string', description: 'openTurn 专用：叠加「本轮概况」之外的内容。逗号分隔可多项。内置关键词（含中文别名）：stats/概况 = 在原文视图之外追加概况；only/只看概况 = 只要概况、不要原文；steps/步时间 = 每步开始时间；detail/明细 = 原生与未认领工具的指令明细；all/全部 = 所有已注册插件的解读 + 明细。插件自定义 key 直接写名字（如 ci.symbols）。不填时：默认视图（用户+末尾步）自带概况，原文视图不附任何段。' },
     recent: { type: 'integer', description: '返回最近 n 条事件记忆总览（默认取配置 recentOverviewN）' },
     enhance: { type: 'boolean', description: 'true 时启用深度查询增强（调模型整合关联展开与上下文，较慢）' },
@@ -1728,7 +1754,13 @@ export function apply(ctx) {
     updateHistory: { type: 'integer', description: 'open 时附带的增量更新记录条数；-1=5，>=0 用该值，缺省按配置（0=不附带）' },
     expandDepth: { type: 'integer', description: 'open 时关联展开层数：-1=按配置，0=不展开，n=n 层' },
     ownerKey: { type: 'string', description: '查询智能体范围：空=本智能体；preset:xxx=指定智能体（id 见 agents=true 概览，显示名如 preset:cordis（创造模式））；all=所有智能体' },
-    agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（有哪些智能体 id+显示名、各自记忆量，跨智能体查询第一步），不执行普通查询' },
+agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（有哪些智能体 id+显示名、各自记忆量，跨智能体查询第一步），不执行普通查询' },
+    sessions: { type: 'boolean', description: 'true 时列出最近会话（按智能体分组、日志修改时间倒序；零模型）。配合 days（默认7，0=全部）、agent（preset:xxx）、page、limit' },
+    days: { type: 'integer', description: 'sessions 模式的时间窗（天），默认 7；0=全部' },
+    agent: { type: 'string', description: 'sessions 模式按智能体过滤（如 preset:standard；空=全部）' },
+    page: { type: 'integer', description: 'sessions / openTurn 最近模式的页码，默认 1' },
+    turns: { type: 'integer', description: 'openTurn 最近模式每页轮次数，默认 30' },
+    limit: { type: 'integer', description: 'sessions 模式每页会话数，默认 20' },
   }, [], memCmdQuery)
   // 5. 记忆写入（统一入口）：kind=keyword 重要关键词（同名返回已有）；necessary 必要记忆；event 事件；update 更新；forget 遗忘
   tool('memory_add', '运动记忆·写入：kind=keyword（默认）创建重要关键词记忆——先查同名与近似标题：精确同名返回已有内容（同一实体信息变化→kind=update 更新；不同实体→用更具体标题新建并自动关联既有记忆），近似候选一并列出供判断消歧；kind=necessary 写入本智能体必要记忆（agent.md 语义，写入当前活跃 custom，随总览注入）；kind=user_profile 写入全局用户画像（跨会话跨智能体共享，随总览注入，让不同智能体快速了解用户习惯）；kind=user_requirements 写入全局用户要求（同上，用户反复强调的通用要求）；kind=event 创建事件记忆（日期目录，直接写入；带会话@轮次自动并入会话聚合记忆）；kind=update 更新已有关键词记忆（diff+mergeDated 自动合并时间变体+forgetIndexes）；kind=edit 按用户明确确认修改任意记忆文件（默认只读保护，必须 force=true）；kind=forget 主动遗忘移入补充；kind=reattach 模型通过上下文判断后挂回/晋升（补充区记忆与会话工作强相关时：挂回当前活跃或移动回重要，触发当前活跃启用得分）。规则：①重要内容先落关键词（kind=keyword），默认自动挂载到当前活跃 keywords 成为指针（方便其他窗口按指针查询），无无缘无故的指向——引用必须真实溯源；②创建/更新关键词时同步维护当前活跃 keywords：对照近期会话工作（works）主题，移除与当前会话无关的过时词，保持关键词与近期工作相关有效（移除时说明理由）；③关键词数量不设硬上限，靠相关性维护约束。', {

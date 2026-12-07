@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Motion Memory v0.6.0",
-    "description": "Cross-session memory (conversation tracking, periodic summaries, traceable documents) plus in-session context handling (context compression and turn recall)."
+"title": "Motion Memory v0.6.3",
+      "description": "In-session context compression plus session/turn browse (cross-session memory kept, low maintenance)."
   }
 }

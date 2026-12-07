@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "main": "index.js",
-  "description": "运动记忆·会话压缩设置页（Host 提供 /mmcompress channel，Client 注册设置分区；仅配置读写）",
+  "description": "运动记忆 · 会话压缩设置页（方案 / 预算 / 触发 / 轮次标记）",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
