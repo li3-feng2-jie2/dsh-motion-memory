@@ -1,32 +1,49 @@
 /**
- * 在 webServer 上注册一个「connection 兼容」的 RPC channel。
+ * 在 DSH 的 connection 上注册 RPC channel。
  *
- * 背景（DSH 0.1.5-rc.1）：`ctx.get('connection').rpc.handle(channel, handler)` 内部会执行
- *   owner.effect(() => owner.webServer.register(route))
- * 其中 owner 是 connection 服务经 Cordis 上下文追踪得到的「访问者上下文」，它解析不到
- * 插件自身声明的 webServer 注入，于是抛
- *   cannot get property "webServer" without inject
- * 实测：直接调用、把 webServer 加进 `export const inject`、用 ctx.inject([...]) 包裹，
- * 三种写法都会抛（ctx.inject 只保证回调执行，回调里再调 handle 依旧抛）。
+ * 主路径（DSH 0.2+ / 0.3）：
+ *   ctx.connection.rpc.handle(channel, handler)
+ * connection 统一负责路由（prefix 挂在 <channel>）、鉴权（auth:'required' →
+ * webserver/authorize → connection.admit）与线上协议；注册归属调用方 fiber，
+ * 插件卸载时自动回收，插件侧不再手写信任栅栏。
  *
- * 因此改为插件自己注册路由，并逐字复刻 connection 的线上协议：
+ * 线上协议与旧自建路由完全一致，客户端无需改动：
  *   POST <channel>/<endpoint>，content-type: application/json
  *   请求体 { type:'client-request', rpcId, method, payload }
  *   响应体 { type:'server-response', rpcId, result }
- * 同时复用 DSH 的信任栅栏 `connection.requestRejection(req)`（Host 白名单 + 浏览器认证），
- * 保持与走 connection channel 时同样的 401/403 行为。
  *
- * @param ctx     插件上下文（需已 inject 'connection'；webServer 用 ctx.get 取，拿不到则跳过）
+ * 回退（DSH 0.1.x）：当时 `rpc.handle` 内部执行
+ *   owner.effect(() => owner.webServer.register(route))
+ * 会因访问者上下文解析不到插件声明的 webServer 而抛
+ *   cannot get property "webServer" without inject
+ * 因此保留「插件自己注册前缀路由 + 手写栅栏」的老路径；0.3.0 起
+ * connection.requestRejection 已删除，该分支只在 rpc.handle 不可用时启用。
+ *
+ * @param ctx     插件上下文（需已 inject 'connection'）
  * @param channel channel 前缀，如 '/mmsettings'（不要带结尾斜杠）
- * @param handler async (endpoint, payload) => result
+ * @param handler async (endpoint, payload) => result（result 为 { ok, value } / { ok:false, error }）
  * @returns 是否注册成功
  */
 export function registerRpcChannel(ctx, channel, handler) {
+  let connection
+  try { connection = ctx.get('connection') } catch (e) { connection = undefined }
+
+  // ① 统一 RPC 通道：路由/鉴权/协议都交给 connection。
+  const rpc = connection && connection.rpc
+  if (rpc && typeof rpc.handle === 'function') {
+    try {
+      rpc.handle(channel, (endpoint, payload) => handler(endpoint, payload))
+      return true
+    } catch (e) {
+      console.error('motion-memory: connection.rpc.handle 注册失败 ' + channel + ': ' + (e && e.message))
+      // 继续尝试老路径（例如宿主没有 WebServer 时）
+    }
+  }
+
+  // ② 回退：自建 webServer 前缀路由（DSH 0.1.x）。
   let webServer
   try { webServer = ctx.get('webServer') } catch (e) { webServer = undefined }
   if (!webServer || typeof webServer.register !== 'function') return false
-  let connection
-  try { connection = ctx.get('connection') } catch (e) { connection = undefined }
 
   const sendJson = (res, status, body) => {
     const text = JSON.stringify(body)
@@ -43,7 +60,8 @@ export function registerRpcChannel(ctx, channel, handler) {
     kind: 'prefix',
     path: channel,
     handler: async (req, res) => {
-      // 与 connection channel 同一道栅栏：Host 白名单（403）+ 浏览器认证（401）
+      // 老版本的信任栅栏：Host 白名单（403）+ 浏览器认证（401）。
+      // 0.3.0 起 requestRejection 已删除，此处会自然跳过（新版本应走 ①）。
       if (connection && typeof connection.requestRejection === 'function') {
         let rejection
         try { rejection = connection.requestRejection(req) } catch (e) { rejection = undefined }

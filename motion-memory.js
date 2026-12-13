@@ -223,13 +223,18 @@ export function apply(ctx) {
       checks.push({ name, ok, required: required !== false, detail })
     }
     add('tools.register', () => typeof ctx.tools?.register === 'function')
-    add('tools.schemas', () => typeof ctx.tools?.schemas === 'function')
+    // 0.2+ 删除了 tools.schemas，工具目录改由 tools.getAll(scope) 提供；
+    // 两者任一在位即可（老版本只有 schemas，新版本只有 getAll）。
+    add('tools.schemas/getAll', () => typeof ctx.tools?.schemas === 'function' || typeof ctx.tools?.getAll === 'function')
     add('ctx.effect', () => typeof ctx.effect === 'function')
     // 以下是「缺了就少个功能」的项，一律 required=false：探测口径多种多样，
     // 误判成"必需项缺失"会把能跑的版本挡在门外，比漏报更糟。
     add('session 事件读取', () => {
-      const m = ctx.get('session')
-      return !!(m && (typeof m.eventAt === 'function' || typeof m.snapshotEvents === 'function' || m.surface))
+      // 0.1.x 是 'session'，0.2+ 只有 'sessions'（store：get/list/prepare）。
+      // 真实读取走 agent.session.surface + eventAt，不依赖该服务，故只作可选探测。
+      const m = ctx.get('session') || ctx.get('sessions')
+      return !!(m && (typeof m.eventAt === 'function' || typeof m.snapshotEvents === 'function'
+        || typeof m.get === 'function' || m.surface))
     }, false)
     add('compaction 引擎', () => !!findCompactionEngine(ctx).engine, false)
     add('workspaceChanges.summary', () => {

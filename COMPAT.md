@@ -6,7 +6,7 @@
 
 **能不能跑，看接口在不在。**
 
-插件在启动和 `memory cmd=status` 时会探测自己依赖的接口（`tools.register`、`tools.schemas`、`ctx.effect`、session 事件读取、compaction 引擎、`workspaceChanges.summary`）：
+插件在启动和 `memory cmd=status` 时会探测自己依赖的接口（`tools.register`、`tools.schemas` / `tools.getAll`、`ctx.effect`、session 事件读取、compaction 引擎、`workspaceChanges.summary`）：
 
 | 探测结果 | 判定 | 后果 |
 |---|---|---|
@@ -22,6 +22,7 @@
 
 | 插件版本 | 曾经逐条复核过（stable） | 同族其他版本（maybe） |
 |---|---|---|
+| **v0.6.4** | **DSH 0.3.0-rc.1**（桌面版，界面通道修复） | DSH 0.3.0、其他 0.2.2-* / 0.2.1-* / 0.2.0-* |
 | **v0.6.0** | **DSH 0.2.1-rc.5**（沿用 v0.5.3 基准） | DSH 0.2.2-rc.5、其他 0.2.1-* / 0.2.0-* |
 | **v0.5.3** | **DSH 0.2.1-rc.5**（桌面版） | 其他 0.2.1-*、0.2.0-* |
 | v0.5.1 | DSH 0.2.0-rc.2 | 其他 0.2.0-* |
@@ -33,8 +34,9 @@
 
 **关于 DSH 0.1.7 / 0.2.0 系列**：v0.5.0 起发布面已包含 0.1.7 适配层（`defineTool` / `createUserMessage` 改本地实现、`tools.register` 包进 `ctx.effect`），并把插件行名改为「**主行包根裸包名 + 包内子包相对路径**」；v0.5.1 在 **DSH 0.2.0-rc.2** 上逐项实测通过（`memory` / `memory_query` / `memory_add` 可用、界面半正常进客户端插件表、设置页「运动记忆」与会话「用户画像」页签可见）。
 
-- **DSH 0.2.1-rc.5**：v0.5.3 的实测基准（`memory` / `memory_query` / `memory_add` 可用，设置页「运动记忆」与会话「用户画像」页签正常）；
-- **DSH 0.2.2-rc.5**：本机桌面版当前版本（`D:\桌面版dsh\resources\runtime\primary-runtime\runtime.json` 的 `desktopVersion`）。已登记进 `compat.json` 的 `iface`（`dsh4`，与 0.2.1 同世代），判定走「接口自检 / 同世代」，不再要求逐条复核；
+- **DSH 0.3.0-rc.1**：v0.6.4 的实测基准（桌面版）。0.3.0 的关键变化：`webserver` 的激活晚于插件 `apply`，界面半必须在 `inject` 里声明 `webServer`，否则 RPC 通道注册报 `RPC channels require a WebServer`（现象：设置页/记忆/画像/压缩四处页面全空）；通道统一走 `ctx.connection.rpc.handle(channel, handler)`，`tools.schemas` 换 `tools.getAll`，`connection.requestRejection` 换 `admit`，`dshHomePath` 换 `profileContext`。已用 `.mmtest/check-rpc.mjs` 端到端验证（无 cookie 401、带 cookie 200、config 与 profile-read 正常）；
+- **DSH 0.2.2-rc.5**：上一代桌面版（`D:\桌面版dsh\resources\runtime\primary-runtime\runtime.json` 的 `desktopVersion`）。已登记进 `compat.json` 的 `iface`（`dsh4`，与 0.2.1 同世代），判定走「接口自检 / 同世代」，不再要求逐条复核；
+- **DSH 0.2.1-rc.5**：v0.5.3 / v0.6.0 的实测基准（`memory` / `memory_query` / `memory_add` 可用，设置页「运动记忆」与会话「用户画像」页签正常）；
 - **DSH 0.2.0-rc.2**：v0.5.1 的实测基准；与 0.2.1 同世代（`dsh4`）；
 - **DSH 0.1.7 系列**：行名形态与 v0.5.0 相同；属于旧世代，装前建议先跑 `memory cmd=status` 看接口自检结果；
 - **DSH 0.1.6 及更早**：接口已换代（`dsh3` / `dsh2`），与 0.6.0 不同世代，自检会缺项，请按 v0.5.0 行的基准处理。

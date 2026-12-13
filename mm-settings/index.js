@@ -14,7 +14,10 @@ import { registerRpcChannel } from '../motion-memory-modules/rpc-route.mjs'
 import { CONFIG_KEYS, writeFileAtomicSync } from '../motion-memory-modules/core.mjs'
 
 export const name = 'mm-settings'
-export const inject = ['fs', 'connection', 'motionMemoryApi']
+// webServer：DSH 0.3.0 起 webserver 的激活晚于插件 apply，通道注册必须等它就绪
+// （否则 connection.rpc.handle 内部 owner.get('webServer') 取不到，报
+//  "RPC channels require a WebServer"；旧的 ctx.get('webServer') 同样为空）。
+export const inject = ['fs', 'connection', 'webServer', 'motionMemoryApi']
 
 export function apply(ctx) {
   const fs = ctx.fs

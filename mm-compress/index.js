@@ -10,7 +10,8 @@ import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from '
 import { registerRpcChannel } from '../motion-memory-modules/rpc-route.mjs'
 
 export const name = 'mm-compress'
-export const inject = ['fs', 'connection']
+// webServer：0.3.0 的 webserver 激活晚于插件 apply，通道注册须等它就绪（同 mm-settings）。
+export const inject = ['fs', 'connection', 'webServer']
 
 // 配置默认值：与界面八个 Section 一一对应（profiles 默认只有「默认配置」一行）
 const COMPRESS_DEFAULTS = {

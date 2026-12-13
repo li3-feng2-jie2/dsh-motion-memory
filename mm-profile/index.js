@@ -11,7 +11,8 @@
 import { registerRpcChannel } from '../motion-memory-modules/rpc-route.mjs'
 
 export const name = 'mm-profile'
-export const inject = ['fs', 'connection', 'motionMemoryApi']
+// webServer：0.3.0 的 webserver 激活晚于插件 apply，通道注册须等它就绪（同 mm-settings）。
+export const inject = ['fs', 'connection', 'webServer', 'motionMemoryApi']
 
 export function apply(ctx) {
   const state = { lastSid: '' }
