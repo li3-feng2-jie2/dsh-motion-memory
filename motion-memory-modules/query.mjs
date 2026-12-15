@@ -23,8 +23,8 @@ export function createQuery(core, deps) {
     readJson, writeJson, listFiles, isTombstone, tombstone,
     necessaryDir, importantDir, archiveBaseDir, dailyBaseDir, noModelDir, periodBaseDir,
     queryOwnerOf, findImportant, findKeyword, findArchive, scopeOwner,
-    scanDir, lastOpTime, pageSlice, isoStr, ownerOf, ownerKeyOfAsync,
-    presetOwnerLabel,
+        scanDir, lastOpTime, pageSlice, isoStr, ownerOf, ownerKeyOfAsync,
+        uniquePath, fileNameOf, presetOwnerLabel,
   } = core
   const {
     resolveModelConfig, expandLinks, readTurnUserTextRetry, readAgentActive,
@@ -32,6 +32,46 @@ export function createQuery(core, deps) {
     recordModelText, searchAllMemories, semanticHits, appendTurnUsage,
     listSessions, listTurns, resolveAlias,
   } = deps || {}
+
+  // 读取归档记录：优先用重要区 tombstone.movedTo 直接定位真实归档文件，
+  // tombstone.at 是归档时间；没有墓碑时回退按标题扫描补充区。
+  function resolveArchiveTarget(raw) {
+    const s = String(raw || '').replace(/\\/g, '/')
+    if (!s) return ''
+    if (/^[A-Za-z]:\//.test(s) || s.startsWith('/')) return s
+    return p(root(), s)
+  }
+  function archiveTimeOf(obj, tombstone) {
+    const t = parseIso(tombstone && tombstone.at)
+    if (t) return t
+    const hist = Array.isArray(obj && obj.history) ? obj.history : []
+    for (let i = hist.length - 1; i >= 0; i--) {
+      const h = hist[i]
+      if (h && h.op === 'move' && h.toPath) {
+        const ht = parseIso(h.at)
+        if (ht) return ht
+      }
+    }
+    return parseIso(obj && obj.updatedAt) || parseIso(obj && obj.createdAt) || 0
+  }
+  async function locateArchive(title, owner) {
+    const tbPath = p(importantDir(), sanitizeFile(String(title)) + '.json')
+    let tb = null
+    try { tb = await readJson(tbPath) } catch (e) {}
+    if (tb && isTombstone(tb) && tb.movedTo) {
+      const target = resolveArchiveTarget(tb.movedTo)
+      const obj = target ? await readJson(target) : null
+      if (obj && !isTombstone(obj) && obj.title === title) {
+        const ow = ownerOf(obj)
+        if (!owner || !ow || ow === owner || ow === 'memory-admin') {
+          return { obj, path: target, name: fileNameOf(target), archiveAt: archiveTimeOf(obj, tb), tombstonePath: tbPath }
+        }
+      }
+    }
+    const hit = await findArchive(title, owner)
+    if (!hit) return null
+    return { obj: hit.obj, path: hit.path, name: hit.name, archiveAt: archiveTimeOf(hit.obj, null), tombstonePath: '' }
+  }
 
   async function memCmdQuery(args, meta) {
   async function deepQueryEnhance(meta, baseText, titles) {
@@ -205,8 +245,18 @@ export function createQuery(core, deps) {
     }
     // ② 打开指定标题阅读（关联展开 + 历史记录）
     if (args.open) {
-      const found = await findImportant(args.open, queryOwnerOf(meta, args))
-      if (!found) return { ok: false, text: '重要记忆中未找到标题：' + args.open + '（可先 keyword 搜索，或开启 queryOtherAgents 扩大范围）' }
+      const qOwnerOpen = queryOwnerOf(meta, args)
+      let found = await findImportant(args.open, qOwnerOpen)
+      let fromArchive = false
+      let archiveInfo = null
+      if (!found) {
+        archiveInfo = await locateArchive(args.open, qOwnerOpen)
+        if (archiveInfo) {
+          found = { obj: archiveInfo.obj, path: archiveInfo.path, name: archiveInfo.name }
+          fromArchive = true
+        }
+      }
+      if (!found) return { ok: false, text: '未找到标题：' + args.open + '（重要区和补充区均未找到；可先 keyword 搜索，或开启 queryOtherAgents 扩大范围）' }
       found.obj.lastAccessedAt = nowIso()
       found.obj.history = found.obj.history || []
       // 防重（v5.1）：同 agent + 同会话 + 同一天 的重复阅读不新增记录，只追加时间到 times 数组
@@ -223,7 +273,33 @@ export function createQuery(core, deps) {
         found.obj.history.push(entry)
       }
       found.obj.history = found.obj.history.slice(-50)  // 防膨胀：与 update/界面保存对齐
-      await writeJson(found.path, found.obj)
+      let activeUpdated = false
+      if (fromArchive) {
+        const destName = fileNameOf(found.path) || (sanitizeFile(String(args.open)) + '.json')
+        const baseDest = p(importantDir(), destName)
+        const atBase = await readJson(baseDest)
+        const dst = (!atBase || isTombstone(atBase)) ? baseDest : await uniquePath(importantDir(), destName)
+        found.obj.location = 'important'
+        found.obj.history.push(histEntry('restore', {
+          ...meta,
+          note: 'open 自动拉起：补充 → 重要',
+          fromPath: relOf(found.path),
+          toPath: relOf(dst),
+        }))
+        found.obj.history = found.obj.history.slice(-50)
+        found.obj.updatedAt = nowIso()
+        await writeJson(dst, found.obj)
+        await tombstone(found.path, dst)
+        try {
+          await touchActive(meta, relOf(dst), 'memory_open_promote', undefined, [
+            { title: String(args.open), kind: 'important', ref: relOf(dst) },
+          ])
+          activeUpdated = !!(meta && (meta.agent || meta.session))
+        } catch (e) {}
+        found = { obj: found.obj, path: dst, name: fileNameOf(dst) }
+      } else {
+        await writeJson(found.path, found.obj)
+      }
       const c = cfg()
       const qn = args.queryHistory === undefined ? (c.queryHistoryN || 0) : (args.queryHistory === -1 ? 5 : Math.max(0, args.queryHistory))
       const un = args.updateHistory === undefined ? (c.updateHistoryN || 0) : (args.updateHistory === -1 ? 5 : Math.max(0, args.updateHistory))
@@ -234,7 +310,12 @@ export function createQuery(core, deps) {
         const href = '记忆累积/' + (kl.location === 'archive' ? '补充' : '重要') + '/' + sanitizeFile(kl.title) + '.json'
         contentMd = contentMd.split(kl.title).join('[' + kl.title + '](' + href + ')')
       }
-      const lines = ['【内容】' + contentMd, '【记忆理由】' + (found.obj.reason || '（无）')]
+      const lines = []
+      if (fromArchive) {
+        const at = archiveInfo && archiveInfo.archiveAt
+        lines.push('【归档拉起】' + (at ? '归档时间 ' + isoStr(at) + '（' + isoStr(at).slice(0, 7) + '）；' : '') + (activeUpdated ? '已从补充区移回重要区并更新当前活跃关键词' : '已从补充区移回重要区'))
+      }
+      lines.push('【内容】' + contentMd, '【记忆理由】' + (found.obj.reason || '（无）'))
       if (qn > 0) {
         const queries = (await recentQueries(qn)).map(q => q.at + ' ' + (q.keyword || q.opened || '-'))
         lines.push('【最近查询】' + (queries.length ? queries.join('；') : '（无）'))
@@ -286,7 +367,7 @@ export function createQuery(core, deps) {
       const lines = ['【活跃索引】']
       if ((idx.recentPeriods || []).length) lines.push('周期：' + idx.recentPeriods.map(r => r.split('/').pop()).join('、'))
       if ((idx.refs || []).length) {
-        const kw = (idx.refs || []).filter(r => r.kind === 'keyword').slice(0, 10)
+        const kw = (idx.refs || []).filter(r => r.kind === 'keyword' || r.kind === 'important' || r.kind === 'archive').slice(0, 10)
         if (kw.length) lines.push('关键词：' + kw.map(r => r.title).join('、'))
         const ev = (idx.refs || []).filter(r => r.kind === 'event').slice(0, 5)
         if (ev.length) lines.push('事件：' + ev.map(r => r.title).join('、'))
@@ -400,8 +481,9 @@ export function createQuery(core, deps) {
 
   // 8. 捡回
   async function memCmdRestore(args, meta) {
-    const found = await findArchive(args.title, scopeOwner(meta))
-    if (!found) return { ok: false, text: '补充文件夹中未找到：' + args.title + '（仅限本智能体记忆；开启 queryOtherAgents 可扩大到其他智能体）' }
+      const loc = await locateArchive(args.title, scopeOwner(meta))
+      if (!loc) return { ok: false, text: '补充文件夹中未找到：' + args.title + '（仅限本智能体记忆；开启 queryOtherAgents 可扩大到其他智能体）' }
+      const found = { obj: loc.obj, path: loc.path, name: loc.name }
     const existing = await findImportant(args.title, scopeOwner(meta))
     if (existing) {
       existing.obj.content = (existing.obj.content ? existing.obj.content + '\n' : '') + found.obj.content
@@ -411,7 +493,7 @@ export function createQuery(core, deps) {
       existing.obj.updatedAt = nowIso()
       await writeJson(existing.path, existing.obj)
       await tombstone(found.path, existing.path)
-      await touchActive(meta, relOf(existing.path), 'memory_restore')
+        await touchActive(meta, relOf(existing.path), 'memory_restore', undefined, [{ title: args.title, kind: 'important', ref: relOf(existing.path) }])
       return { ok: true, text: '已捡回并合并到同名记忆：' + args.title + '（补充内容已追加）' }
     }
     const dst = await uniquePath(importantDir(), fileNameOf(found.path))
@@ -420,7 +502,7 @@ export function createQuery(core, deps) {
     found.obj.updatedAt = nowIso()
     await writeJson(dst, found.obj)
     await tombstone(found.path, dst)
-    await touchActive(meta, relOf(dst), 'memory_restore')
+      await touchActive(meta, relOf(dst), 'memory_restore', undefined, [{ title: args.title, kind: 'important', ref: relOf(dst) }])
     return { ok: true, text: '已捡回移入重要：' + args.title + '（' + relOf(dst) + '）' }
   }
 

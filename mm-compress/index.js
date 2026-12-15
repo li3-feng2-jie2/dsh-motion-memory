@@ -13,7 +13,13 @@ export const name = 'mm-compress'
 // webServer：0.3.0 的 webserver 激活晚于插件 apply，通道注册须等它就绪（同 mm-settings）。
 export const inject = ['fs', 'connection', 'webServer']
 
-// 配置默认值：与界面八个 Section 一一对应（profiles 默认只有「默认配置」一行）
+// 配置默认值：与界面 Section 一一对应（profiles 默认只有「默认配置」一行）
+// 规则列表：百分比 1..99 + 动作（自动/提醒）；默认 80% 自动、60% 提醒、40% 提醒。
+// 100% 非模型压缩兜底是运行时固定行为，不进规则列表。
+const DEFAULT_RULES = [{ percent: 80, action: 'auto' }, { percent: 60, action: 'remind' }, { percent: 40, action: 'remind' }]
+const RULE_ACTIONS = ['auto', 'remind']
+// deepseek-account 下的模型默认授权（不写入 compress.authorizedModels，避免配置随目录变化）
+const DEFAULT_AUTH_PROVIDER = 'deepseek-account'
 const COMPRESS_DEFAULTS = {
   enabled: true,
   backend: 'native',
@@ -35,6 +41,10 @@ const COMPRESS_DEFAULTS = {
   subagentSkipDone: false,
   // v17：压缩前的模型预选（全局默认；档案行可覆盖）
   allowModelCompress: false,
+  // 模型授权：只存用户勾选的非 deepseek-account 模型（provider/model 粒度）
+  authorizedModels: [],
+  // 规则列表：缺省→默认三档；显式数组→按白名单收敛并倒序（见 sanitizeRules）
+  rules: DEFAULT_RULES,
 }
 const BACKENDS = ['native', 'digest']
 const AUTO_TRIGGERS = ['0.8', 'off']
@@ -133,6 +143,50 @@ function sanitizeProfiles(input) {
   return { profiles: out, dropped }
 }
 
+// 规则：字段缺失/非数组 → 默认三档；显式数组 → 逐条收敛（percent 1..99 整数且唯一、action ∈ auto/remind），
+// 按 percent 倒序；非法条目丢弃（显式空数组保留为空），与 context-rules.mjs 的 normalizeCompressRules 同一口径。
+function defaultRules() {
+  return DEFAULT_RULES.map(r => ({ percent: r.percent, action: r.action }))
+}
+function sanitizeRules(input) {
+  if (!Array.isArray(input)) return defaultRules()
+  const out = []
+  const seen = new Set()
+  for (const row of input) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue
+    const p = Number(row.percent)
+    if (!Number.isFinite(p) || Math.round(p) !== p) continue
+    const percent = Math.round(p)
+    if (percent < 1 || percent > 99) continue
+    const action = RULE_ACTIONS.indexOf(row.action) >= 0 ? row.action : null
+    if (!action) continue
+    if (seen.has(percent)) continue
+    seen.add(percent)
+    out.push({ percent, action })
+  }
+  out.sort((a, b) => b.percent - a.percent)
+  return out
+}
+
+// 模型授权：只存非 deepseek-account 的用户选择；按 provider+model 去重，空值/非法值丢弃。
+function sanitizeAuthorizedModels(input) {
+  if (!Array.isArray(input)) return []
+  const out = []
+  const seen = new Set()
+  for (const row of input) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue
+    const provider = normStr(row.provider, 80)
+    const model = normStr(row.model, 160)
+    if (!provider || !model) continue
+    if (provider === DEFAULT_AUTH_PROVIDER) continue
+    const key = provider + '\u0000' + model
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({ provider, model })
+  }
+  return out
+}
+
 // compress 对象：按白名单逐键收敛（缺省键补默认值，非法值回落默认值）
 function sanitizeCompress(input) {
   const src = input && typeof input === 'object' ? input : {}
@@ -162,6 +216,9 @@ function sanitizeCompress(input) {
   out.includeSubagents = src.includeSubagents === undefined ? COMPRESS_DEFAULTS.includeSubagents : !!src.includeSubagents
   out.subagentSkipDone = src.subagentSkipDone === undefined ? COMPRESS_DEFAULTS.subagentSkipDone : !!src.subagentSkipDone
   out.allowModelCompress = src.allowModelCompress === undefined ? COMPRESS_DEFAULTS.allowModelCompress : !!src.allowModelCompress
+  // 模型授权与规则列表：字段缺失补默认，非法值收敛（不丢其他已有字段）
+  out.authorizedModels = sanitizeAuthorizedModels(src.authorizedModels)
+  out.rules = sanitizeRules(src.rules)
   return out
 }
 

@@ -161,7 +161,7 @@ function parseArguments(v) {
  *
  * 日志信封里的 `surfaceOp` 是权威依据：
  *   'append'                         → 该事件进入表面
- *   { op:'replace', start, end }     → 先移除 [start,end] 内的表面节点，再把本条加进去
+ *   { op:'replace', start/end 或 startSeq/endSeq } → 先移除区间内表面节点，再把本条加进去
  * （压缩落盘就是 append 一条 user/message 检查点 + replace 旧区间，见 region.ts commitCompactionBody）
  *
  * 旧日志一条 surfaceOp 都没有时，退化为「user/message、assistant/message、tool/result 全部视为 append」。
@@ -182,14 +182,15 @@ export function buildSurface(events) {
     const op = e.surfaceOp
     let append = false
     if (op === 'append') append = true
-    else if (op && typeof op === 'object' && op.op === 'replace') {
-      const a = num(op.start)
-      const b = num(op.end)
-      for (let i = nodes.length - 1; i >= 0; i--) {
-        if (nodes[i] >= a && nodes[i] <= b) nodes.splice(i, 1)
-      }
-      append = true
-      replaced++
+      else if (op && typeof op === 'object' && op.op === 'replace') {
+        // DSH 0.3.0-rc.2 的 surfaceOp 使用 startSeq/endSeq；旧日志/其它路径用 start/end，两种都兼容。
+        const a = num(op.start !== undefined ? op.start : op.startSeq)
+        const b = num(op.end !== undefined ? op.end : op.endSeq)
+        for (let i = nodes.length - 1; i >= 0; i--) {
+          if (nodes[i] >= a && nodes[i] <= b) nodes.splice(i, 1)
+        }
+        append = true
+        replaced++
     } else if (!anyOp && (e.type === 'user/message' || e.type === 'assistant/message' || e.type === 'tool/result')) {
       append = true
     }
@@ -900,10 +901,11 @@ export function planCompaction(idx, entries, budget) {
  * 逐行对照原实现：
  *   1. pricedNodes 为空 → null
  *   2. surface 与 measurement 的 seq 序列必须完全一致，否则抛错（同原文案）
- *   3. 从末尾往前累加 tokens，到 ≥ retainTokens 的那个下标就是 keepFromIdx
- *   4. keepFromIdx === 0 → null
- *   5. 往前回退到 toolPairingBalancedBefore 为真的切点；到 0 → null
- *   6. 返回 { start: surface[0], end: surface[keepFromIdx - 1] }
+ *   3. 先跳过受保护的初始 system/message（firstIdx = 0 或 1）
+ *   4. 从末尾往前累加 tokens，到 ≥ retainTokens 的那个下标就是 keepFromIdx
+ *   5. keepFromIdx <= firstIdx → null
+ *   6. 往前回退到 toolPairingBalancedBefore 为真的切点；到 firstIdx → null
+ *   7. 返回 { start: surface[firstIdx], end: surface[keepFromIdx - 1] }
  *
  * 与原实现的差异（如实说明）：
  *   - 原实现用 session 的权威 TokenMeasurement（provider 路由计价）与本会话表面对象；
@@ -925,6 +927,14 @@ export function selectCompactableRangeLocal(session, measurement, retainTokens) 
   if (nodes.length !== priced.length || nodes.some((seq, i) => seq !== priced[i].seq)) {
     throw new Error('compaction: token-meter surface does not match the current session surface')
   }
+  // 当前 DSH：surface[0] 若是受保护的初始 system/message，压选区从下一个节点开始
+  // （与 compaction-basic 的 systemHead / selectCompactableRange 同口径）。
+  let head = null
+  try {
+    if (typeof session.eventAt === 'function') head = session.eventAt(nodes[0])
+    if (!head && session.eventBySeq && typeof session.eventBySeq.get === 'function') head = session.eventBySeq.get(nodes[0])
+  } catch (e) {}
+  const firstIdx = head && head.type === 'system/message' ? 1 : 0
 
   const retain = Math.max(0, num(retainTokens))
   let accumulated = 0
@@ -934,16 +944,16 @@ export function selectCompactableRangeLocal(session, measurement, retainTokens) 
     keepFromIdx = i
     if (accumulated >= retain) break
   }
-  if (keepFromIdx === 0) return null
+  if (keepFromIdx <= firstIdx) return null
 
   const cuts = balanceCutsLocal(session)
-  while (keepFromIdx > 0) {
+  while (keepFromIdx > firstIdx) {
     if (cuts[keepFromIdx] === true) break
     keepFromIdx--
   }
-  if (keepFromIdx === 0) return null
+  if (keepFromIdx <= firstIdx) return null
 
-  return { start: nodes[0], end: nodes[keepFromIdx - 1] }
+  return { start: nodes[firstIdx], end: nodes[keepFromIdx - 1] }
 }
 
 // ── precis 分级校验（与 turn-marks 同口径）──────────────────────────────────
@@ -1049,7 +1059,7 @@ function computePlanOnce(input) {
   // 展示仍报用户配置的 15,000）。dryRun 不传 displayBudget → 两者相同，行为不变。
   const budget = Math.max(0, num(o.budget) || 15000)
   const displayBudget = Math.max(0, num(o.displayBudget) || budget)
-  // 原生全前缀模式：批次 3 的 compactNow 永远压 [surface[0], cutoff]，
+  // 原生全前缀模式：批次 3 的 compactNow 压 [首个可压表面节点, cutoff]（surface[0] 若是受保护的初始 system/message 则跳过），
   // 中间轮次「丢弃」不构成切洞（前缀连续性只对 append 区间控制有意义，批次 4）。
   const nativeFullRange = o.nativeFullRange === true
   const hintTokens = Math.max(0, num(o.hintTokens) || 0)
@@ -1059,12 +1069,18 @@ function computePlanOnce(input) {
 
   const surface = buildSurface(events)
 
+  // 受保护的初始 system/message 不进入压缩规划：引擎选区会跳过它，
+  // 也不能在「轮次是否还在表面上」的判断里被当成旧的轮次残留。
+  const headEv = surface.nodes.length ? surface.eventBySeq.get(surface.nodes[0]) : null
+  const firstSurfaceIdx = headEv && headEv.type === 'system/message' ? 1 : 0
+  const compactSurface = surface.nodes.slice(firstSurfaceIdx)
+
   // 只保留「还在表面上」的轮次：已被上一次压缩替换掉的轮次不再参与重算
   const activeTurnSeqs = []
   for (const ts of index.turnSeqs) {
     const end = Number.isFinite(ts.end) ? ts.end : Infinity
     let hit = false
-    for (const s of surface.nodes) {
+    for (const s of compactSurface) {
       if (s >= ts.start && s <= end) { hit = true; break }
     }
     if (hit) activeTurnSeqs.push(ts)
@@ -1089,7 +1105,7 @@ function computePlanOnce(input) {
     turns: turnsMap,
     turnSeqs: activeTurnSeqs,
     compactions: index.compactions,
-    surface: surface.nodes,
+    surface: compactSurface,
     maxTurn: index.maxTurn,
   }
   const plan = planCompaction(activeIndex, seatPlan, budget)
@@ -1141,7 +1157,7 @@ function computePlanOnce(input) {
       if (sorted[i] !== sorted[i - 1] + 1) gaps.push(sorted[i - 1] + '→' + sorted[i])
     }
     const seqOk = num(plan.startSeq) > 0 && num(plan.endSeq) > 0 && plan.startSeq <= plan.endSeq
-    // 原生全前缀模式下区间恒为 [surface[0], cutoff]，覆盖全部保留轮次，
+    // 原生全前缀模式下区间恒为 [首个可压表面节点, cutoff]，覆盖全部保留轮次，
     // 中间被丢弃的轮次只是「不写进摘要」，不构成区间切洞。
     const contiguityOk = nativeFullRange || prefixOk
     checks.push({
@@ -1895,7 +1911,7 @@ export function runDryRun(input) {
   ]
   if (range) lines.push('尾锚定选区：seq ' + range.start + ' → ' + range.end + '（retainTokens=' + fmt(p.retainTokens) + '）')
   else lines.push('尾锚定选区：' + (rangeError ? '计算失败（' + rangeError + '）' : '无可选区'))
-  lines.push('区间模式：原生全前缀 [surface[0], cutoff]（append / recompact 区间控制待批次 4）')
+  lines.push('区间模式：原生全前缀（跳过初始 system/message）[首个可压节点, cutoff]（append / recompact 区间控制待批次 4）')
   // 只有「体积收缩」没通过时，多半是内容本来就装得下（轮次少 / 预算大），
   // 不是配置或数据出错。不说清楚，模型会以为是失败并反复重试。
   const failedChecks = (checks || []).filter(c => c && c.ok !== true)

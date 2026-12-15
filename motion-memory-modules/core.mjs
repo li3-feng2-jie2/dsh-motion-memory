@@ -857,6 +857,16 @@ export function createCore(ctx) {
         includeSubagents: true,
         subagentSkipDone: false,
         allowModelCompress: false,
+        // 上下文压缩授权（v0.7）：provider/model 粒度；deepseek-account provider 下的模型隐式授权，不写入此数组。
+        // 授权只能在设置页加入列表（模型选择即授权），压缩规则/提醒都不决定授权。
+        authorizedModels: [],
+        // 上下文压缩规则（v0.7）：按百分比降序、1..99、同百分比唯一；action 仅 auto/remind。
+        // 100% 非模型兜底是隐式行为，不进列表；旧 autoTrigger 仅保留兼容，不再作为规则依据。
+        rules: [
+          { percent: 80, action: 'auto' },
+          { percent: 60, action: 'remind' },
+          { percent: 40, action: 'remind' },
+        ],
       },
           // 轮次工具使用情况（v0.5.4）：模型查轮次时，按适配插件注册的「功能 key」
           // 追加一段「本轮工具使用情况」——由插件自己把调用重新解读成一句人话。

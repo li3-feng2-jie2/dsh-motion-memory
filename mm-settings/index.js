@@ -212,6 +212,13 @@ export function apply(ctx) {
         includeSubagents: true,
         subagentSkipDone: false,
         allowModelCompress: false,
+        // v0.7：授权模型列表 + 规则列表（与 core.mjs defaultConfig / mm-compress COMPRESS_DEFAULTS 同步）
+        authorizedModels: [],
+        rules: [
+          { percent: 80, action: 'auto' },
+          { percent: 60, action: 'remind' },
+          { percent: 40, action: 'remind' },
+        ],
       },
       profiles: [{ id: 'default', type: '默认配置', models: [] }],
       confirmPrefs: {},
@@ -1466,6 +1473,13 @@ export function apply(ctx) {
         await writeJson(dst, o)
         // 原位置留 tombstone
         await writeJson(src, { tombstone: true, movedTo: relOf(dst, r), at: nowIso() })
+        // 同步各智能体活跃关键词：归档后不再保留死链指针
+        try {
+          const api = ctx.get('motionMemoryApi')
+          if (api && typeof api.pruneDeadActiveKeywords === 'function') {
+            await api.pruneDeadActiveKeywords({ note: '界面手动移补充同步' })
+          }
+        } catch (e) {}
         return { ok: true, text: '已删除关键词记忆：' + title + '（归档到补充区）' }
       }
       case 'mm-keyword-restore': {

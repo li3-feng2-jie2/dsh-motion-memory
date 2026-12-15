@@ -120,7 +120,22 @@ import { selectCandidateTurns, buildSelectPrompt, parseSelectReply, mergeSelectM
 // 第三批：computePlan（dryRun 与真写入共用同一链路）+ renderText/measureRender（检查点正文渲染）
 import { runDryRun, computePlan, measureRender, compressNoticeLines } from './motion-memory-modules/compress-plan.mjs'
 // 压缩后端补丁（第三批）：给引擎实例装 compactRegion + summarize（依赖注入，便于单测）
-import { installDigestBackend, surfaceNodesOf, findCompactionEngine, agentSidOf, compactWithFallback } from './motion-memory-modules/compress-backend.mjs'
+import { installDigestBackend, installRuleBackend, surfaceNodesOf, findCompactionEngine, agentSidOf, compactWithFallback, firstCompactableIndex } from './motion-memory-modules/compress-backend.mjs'
+// 上下文授权/规则/提醒纯逻辑（v0.7）：模型授权判定、规则归一化、提醒状态推进
+import {
+  CONTEXT_REMIND_MIN_WINDOW,
+  defaultCompressRules,
+  normalizeCompressRules,
+  normalizeAuthorizedModels,
+  remindThresholds,
+  isModelAuthorized,
+  resolveModelIdentity,
+  crossedRemindThreshold,
+  advanceRemindLevel,
+  contextManagementLines,
+  approvalOutcomeAllowed,
+  approvalRejectionText,
+} from './motion-memory-modules/context-rules.mjs'
 // 记忆文件对象管理模块（拆分，B 档）：MemFiles 工厂（7 类记忆文件 load/save/migrate，依赖注入）
 import { createMemFiles } from './motion-memory-modules/mem-files.mjs'
 // 会话日志状态化读取模块（拆分，B 档）：帧级增量读取/事件读取/标题读取工厂（依赖注入）
@@ -263,7 +278,7 @@ export function apply(ctx) {
     activeIndexPath, activeKeyOf, readTurnUserTextRetry, summarySimilar,
     agentActivePath, agentActiveTitle, readAgentActive, withSourceRef,
     pushMergedHistory, queryDayCount, ensureSessionWorkSegment,
-    archiveWorksSegment, restoreWorksSegment, writeActive, refreshActiveIndex, touchActive,
+    archiveWorksSegment, restoreWorksSegment, writeActive, refreshActiveIndex, touchActive, pruneDeadKeywordRefs,
   } = active
 
   // 记忆管理员域（C 档拆分）：调度/模型/压缩引擎（跨域 deps：链接段/active/track/轮次读取）
@@ -283,7 +298,7 @@ export function apply(ctx) {
     scheduleWork, resolveModelConfig, chunkCompress,
     readStepRange, stepsToText, readTurnUserText,
     restoreWorksSegment, ensureSessionWorkSegment, readAgentActive, writeActive,
-    withSourceRef, buildSessionRef, reloadConfigIfChanged,
+    withSourceRef, buildSessionRef, reloadConfigIfChanged, pruneDeadKeywordRefs,
   })
   const {
     trackCfg, hasTrackSummary, runTurnSummary, runTurnSummaryTask, applyEconomize,
@@ -961,6 +976,20 @@ export function apply(ctx) {
   }
 
   // ── 配置（defaultConfig/cfg 已拆至 ../motion-memory-modules/core.mjs——顶层解构同名引入）
+  // 旧配置的 compress 是整块保留（浅合并不会补嵌套字段）：补齐 v0.7 契约的
+  // authorizedModels / rules。缺失时用默认；已有数组做一次归一化（规则按百分比降序、
+  // 去掉非法项/重复百分比），不覆盖用户值。
+  function fillCompressDefaults(conf) {
+    if (!conf || typeof conf !== 'object') return
+    if (!conf.compress || typeof conf.compress !== 'object') return
+    conf.compress.rules = Array.isArray(conf.compress.rules)
+      ? normalizeCompressRules(conf.compress.rules)
+      : defaultCompressRules()
+    conf.compress.authorizedModels = Array.isArray(conf.compress.authorizedModels)
+      ? normalizeAuthorizedModels(conf.compress.authorizedModels)
+      : []
+  }
+
   async function init() {
     let conf = readConfigFile()
     // 一次性迁移：固定位置无配置时，从旧位置读取并合并。
@@ -981,6 +1010,7 @@ export function apply(ctx) {
     // 合并默认字段（旧配置缺字段补齐，已有字段保留，不覆盖用户设置）
     const def = defaultConfig(baseWs())
     for (const k of Object.keys(def)) { if (conf[k] === undefined) conf[k] = def[k] }
+    fillCompressDefaults(conf)
     // 旧配置迁移：cascadeLinks(bool) → cascadeDepth(int)
     if (conf.cascadeDepth === undefined && conf.cascadeLinks !== undefined) {
       conf.cascadeDepth = conf.cascadeLinks ? 1 : 0
@@ -1027,6 +1057,7 @@ export function apply(ctx) {
       // 合并默认字段（与 init 同逻辑）
       const def = defaultConfig(baseWs())
       for (const k of Object.keys(def)) { if (conf[k] === undefined) conf[k] = def[k] }
+      fillCompressDefaults(conf)
       if (conf.cascadeDepth === undefined && conf.cascadeLinks !== undefined) {
         conf.cascadeDepth = conf.cascadeLinks ? 1 : 0
         delete conf.cascadeLinks
@@ -1250,7 +1281,8 @@ export function apply(ctx) {
       .replace(/<\/?\s*system-reminder[^>]*>/gi, '[标签已中和]')
       .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
   }
-  function renderOverview(entries) {
+  function renderOverview(entries, opts) {
+    const o = opts || {}
     const trackOn = !!(cfg().admin && cfg().admin.track)
     const lines = [
       '<system-reminder>',
@@ -1262,6 +1294,8 @@ export function apply(ctx) {
     if (entries.userProfile) lines.push('用户画像：' + injText(entries.userProfile))
     if (entries.userReqs) lines.push('用户要求：' + injText(entries.userReqs))
     if (entries.keywords && entries.keywords.length) lines.push('当前活跃关键词：' + injText(entries.keywords.join('、')))
+    else lines.push('当前活跃关键词：（空）')
+    lines.push('归档关键词：可按时间查询补充区（含自动归档）——memory（cmd=recall_past，months=…，days=…）；读取用 memory_query（open=标题），归档词读后自动拉起回活跃')
     // 待总结提醒：区分对话跟踪状态——未开启：大段工作完成后自行总结；已开启：跟踪自动总结，不需全部自行总结
     if (!trackOn) {
       lines.push('⚠ 本会话未开启对话跟踪：大段工作完成后请自行总结记录——把总结写入当前会话工作（works）；若该会话尚无对应的事件记忆，同时创建事件记忆记录同样的轮次总结。')
@@ -1282,6 +1316,13 @@ export function apply(ctx) {
     lines.push('- 任务涉及以往工作、用户提及"上次/之前" → 先 memory_query 查相关记忆')
     lines.push('- 用户反复强调的内容（"记住/以后都这样"） → memory_add（kind=necessary）写入必要记忆')
     lines.push('- 达成阶段性成果/重要经验 → memory_add（kind=event）沉淀事件；需要时 memory（cmd=notify）查看变更通知')
+    // 上下文管理段（v0.7）：按当前模型是否授权给不同指引；不出现旧「模型自主」百分比档。
+    // 「模型预选」（allowModelCompress）是压缩时让模型挑 fold/keep/precis，与本段授权无关。
+    for (const cmLine of contextManagementLines(o.modelAuthorized === true)) lines.push(cmLine)
+    // 压缩后一次性说明并入同一条消息（调用方传入），避免与压缩后总览恢复各发一条重复通知
+    if (Array.isArray(o.extraLines) && o.extraLines.length) {
+      for (const extraLine of o.extraLines) lines.push(injText(extraLine))
+    }
     lines.push('</system-reminder>')
     return createUserMessage({
       content: [{ type: 'text', text: lines.join('\n') }],
@@ -1395,6 +1436,41 @@ export function apply(ctx) {
     } catch (e) { return { unknown: true } }
   }
 
+  // 表面替换代数（0.3.0 的 SessionSurface.replaceGeneration）：压缩/剪枝等 replace 会让它 +1。
+  // 只用于「是否需要检查总览是否还在表面」的 O(1) 快速判断，不触碰事件日志。
+  function surfaceReplaceGeneration(agent) {
+    try {
+      const surf = agent && agent.session && agent.session.surface
+      const g = surf && surf.replaceGeneration
+      return (typeof g === 'number' && Number.isFinite(g)) ? g : null
+    } catch (e) { return null }
+  }
+
+  // 压缩后恢复专用：surface 上是否还有「完整总览」消息（不是变更提醒）。
+  // 旧 overviewHistorySurface 会把 delta 也当成总览证据（迁移采纳用），但压缩后判断
+  // 「总览是否被移除」必须区分完整总览与 delta，否则 delta 还在就会误判总览还在。
+  function fullOverviewOnSurface(agent) {
+    try {
+      const nodes = sessionSurfaceNodes(agent)
+      if (!nodes.length) return { found: false }
+      const s = agent && agent.session
+      const hasEventAt = !!(s && typeof s.eventAt === 'function')
+      const hasEvents = !!(s && Array.isArray(s.events))
+      let readAny = false
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const ev = sessionEventAt(agent, nodes[i])
+        if (!ev) continue
+        readAny = true
+        if (ev.type !== 'user/message') continue
+        if (!readOverview(ev.data && ev.data.source)) continue
+        const txt = textOfContent(ev.data && ev.data.content) || ''
+        if (txt.indexOf('运动记忆·会话总览') >= 0) return { found: true }
+      }
+      if (nodes.length && !readAny && !hasEventAt && !hasEvents) return { unknown: true }
+      return { found: false }
+    } catch (e) { return { unknown: true } }
+  }
+
   // 子代理判别：session.header 携带 CreateSessionOptions.meta 的
   // origin:'subagent' / parentSession（fork 血统）；无法读取/判定 → 按子代理处理（fail-closed）
   function isSubagentSession(agent) {
@@ -1409,12 +1485,20 @@ export function apply(ctx) {
   }
 
   // 持久标记读写（active.<owner>.json 的 overviewInjected 字段）：
-  //   readOverviewMark → { injected:false }（明确未注入）| { injected:true,p,r } | null（读取异常/不确定）
+  //   readOverviewMark → { injected:false }（明确未注入）| { injected:true,p,r,gen } | null（读取异常/不确定）
+  //   gen = 注入时 surface.replaceGeneration：压缩/表面替换后代数变化，用于判断是否需要恢复总览
   async function readOverviewMark(ownerKey, sid) {
     try {
       const { obj } = await readAgentActive(ownerKey || '')
       const m = obj && obj.overviewInjected && obj.overviewInjected[sid]
-      if (m && m.injected) return { injected: true, p: String(m.p || ''), r: String(m.r || '') }
+      if (m && m.injected) {
+        return {
+          injected: true,
+          p: String(m.p || ''),
+          r: String(m.r || ''),
+          gen: (typeof m.gen === 'number' && Number.isFinite(m.gen)) ? m.gen : null,
+        }
+      }
       return { injected: false }
     } catch (e) { return null }
   }
@@ -1422,7 +1506,9 @@ export function apply(ctx) {
     try {
       const { obj, path } = await readAgentActive(ownerKey || '')
       obj.overviewInjected = obj.overviewInjected || {}
-      obj.overviewInjected[sid] = { injected: true, at: nowIso(), p: entry.p || '', r: entry.r || '' }
+      const rec = { injected: true, at: nowIso(), p: entry.p || '', r: entry.r || '' }
+      if (typeof entry.gen === 'number' && Number.isFinite(entry.gen)) rec.gen = entry.gen
+      obj.overviewInjected[sid] = rec
       // 裁剪：仅保留最近 400 个会话标记，防文件无限膨胀
       const keys = Object.keys(obj.overviewInjected)
       if (keys.length > 600) {
@@ -1463,7 +1549,8 @@ export function apply(ctx) {
   //   ③ 标记已注入且内容未变 → 不注入；标记已注入但画像/要求变化 → 只补一次变更提醒；
   //   ④ 确定未注入（新会话）→ 注入一次完整总览；
   //   标记/证据读取失败、状态不确定 → 静默（不注入不剔除，防污染上下文与错误执行）。
-  ctx.on('agent/pre-step', async ({ agent, messages, signal }, next) => {
+  const overviewGenSeen = new Map()  // sid → 最近一次已检查/写入的表面替换代数（重启后由标记里的 gen 兜底）
+  ctx.on('agent/pre-step', async ({ agent, messages, signal, modelSelection }, next) => {
     const decision = await next()
     if (decision.kind === 'reject') return decision
     try {
@@ -1488,34 +1575,76 @@ export function apply(ctx) {
       // ④ 持久标记判定
       const mark = await readOverviewMark(ownerKey, sid)
       if (mark === null) return decision          // 不确定 → 静默
+      // 当前模型是否授权：只决定总览「上下文管理」段写法；与压缩规则/提醒无关
+      const modelId = resolveModelIdentity(agent, modelSelection, null)
+      const modelAuthorized = isModelAuthorized(modelId.provider, modelId.model, ((cfg() && cfg().compress) || {}).authorizedModels)
+      const renderFull = (extraLines) => renderOverview(entries, { modelAuthorized, extraLines })
       if (mark.injected) {
-        // 已注入且内容未变 → 不再注入
-        if (mark.p === curP && mark.r === curR) return decision
+        // 压缩/表面替换后的总览恢复：只在表面替换代数变化（或标记里没有代数＝升级前存量）时
+        // 检查一次表面；平时每步只做 O(1) 代数比较，不扫描整个表面。
+        const gen = surfaceReplaceGeneration(agent)
+        const seenGen = overviewGenSeen.get(sid)
+        const knownGen = (typeof seenGen === 'number') ? seenGen : (typeof mark.gen === 'number' ? mark.gen : null)
+        let genChecked = false
+        if (gen !== null && (knownGen === null || gen !== knownGen)) {
+          genChecked = true
+          const onSurface = fullOverviewOnSurface(agent)
+          if (onSurface.unknown) {
+            if (gen !== null) overviewGenSeen.set(sid, gen)  // 无法判定：先记下代数，避免每步重扫
+            return decision
+          }
+          if (!onSurface.found) {
+            // 总览已被 replace 移除 → 补注入完整总览（上下文管理段随当前模型授权重算）
+            // 若正好有压缩后一次性说明，并进同一条消息，避免两条通知重复。
+            const extra = []
+            const cn = compressNotice.get(sid)
+            if (cn) {
+              compressNotice.delete(sid)
+              extra.push(...compressNoticeLines(cn))
+            }
+            const ok = await writeOverviewMark(ownerKey, sid, { p: curP, r: curR, gen })
+            if (!ok) return decision
+            if (gen !== null) overviewGenSeen.set(sid, gen)
+            if (overviewGenSeen.size > 400) overviewGenSeen.clear()
+            return { kind: 'enter', messages: [...decision.messages, renderFull(extra)] }
+          }
+          // 总览还在（或只是其它区域被替换）：记下新代数，后续步骤不再重复扫描
+          if (gen !== null) overviewGenSeen.set(sid, gen)
+        }
+        // 已注入且内容未变 → 不再注入（代数变化时补写标记，供重启后判断）
+        if (mark.p === curP && mark.r === curR) {
+          if (genChecked && gen !== null) await writeOverviewMark(ownerKey, sid, { p: curP, r: curR, gen })
+          return decision
+        }
         // 已注入但用户画像/用户要求变化 → 只补一次变更提醒（先更新标记，成功后才注入）
-        const ok = await writeOverviewMark(ownerKey, sid, { p: curP, r: curR })
+        const ok = await writeOverviewMark(ownerKey, sid, { p: curP, r: curR, gen })
         if (!ok) return decision
+        if (gen !== null) overviewGenSeen.set(sid, gen)
         const note = renderOverviewDelta(entries, mark)
         if (!note) return decision
         return { kind: 'enter', messages: [...decision.messages, note] }
       }
       // ⑤ 未注入：升级前存量会话若 surface 已有总览消息 → 采纳为“已注入”，不重复注入
+      const gen = surfaceReplaceGeneration(agent)
       const evidence = overviewHistorySurface(agent)
       if (evidence.unknown) return decision       // 无法判定 → 静默
       if (evidence.found) {
         // 新形状已带哈希 → 直接落标记；旧形状（v0.4.4 及更早）→ 回退为"读文本现算哈希"
         const ep = typeof evidence.p === 'string' ? evidence.p : sectionHash(evidence.userProfile || '')
         const er = typeof evidence.r === 'string' ? evidence.r : sectionHash(evidence.userReqs || '')
-        const ok = await writeOverviewMark(ownerKey, sid, { p: ep, r: er })
+        const ok = await writeOverviewMark(ownerKey, sid, { p: ep, r: er, gen })
         if (!ok) return decision
+        if (gen !== null) overviewGenSeen.set(sid, gen)
         // 与旧总览快照相比有画像/要求变化 → 补一次变更提醒
         const note = renderOverviewDelta(entries, { p: ep, r: er })
         if (note) return { kind: 'enter', messages: [...decision.messages, note] }
         return decision
       }
       // ⑥ 确定未注入（新会话/空 surface）→ 注入一次完整总览；标记写成功后才注入
-      const ok = await writeOverviewMark(ownerKey, sid, { p: curP, r: curR })
+      const ok = await writeOverviewMark(ownerKey, sid, { p: curP, r: curR, gen })
       if (!ok) return decision
-      return { kind: 'enter', messages: [...decision.messages, renderOverview(entries)] }
+      if (gen !== null) overviewGenSeen.set(sid, gen)
+      return { kind: 'enter', messages: [...decision.messages, renderFull()] }
     } catch (e) {
       return decision
     }
@@ -1607,6 +1736,24 @@ export function apply(ctx) {
         const now = new Date()
         const ymd = now.getFullYear() + '-' + pad2(now.getMonth() + 1) + '-' + pad2(now.getDate())
         const hm = pad2(now.getHours()) + ':' + pad2(now.getMinutes())
+            // 进程重启后 turnMarkDate 是空的：查会话历史中最近一条本插件轮次标记的完整日期。
+            // 历史里已有今天的完整日期，就只补 HH:MM，不重复注入 YYYY-MM-DD。
+            if (turnMarkDate.get(sid) !== ymd) {
+              try {
+                const events = await readSessionEvents(sid)
+                for (let i = (events || []).length - 1; i >= 0; i--) {
+                  const ev = events[i]
+                  if (!ev || ev.type !== 'user/message') continue
+                  const src = ev.data && ev.data.source
+                  if (!src || src.plugin !== 'motion-memory' || src.form !== 'notice' || !String(src.summary || '').startsWith('turn-mark #')) continue
+                  const txt = textOfContent(ev.data && ev.data.content) || ''
+                  const m = /轮次\s+\d+\s*\n\s*(\d{4}-\d{2}-\d{2})[ T]\d{2}:\d{2}/.exec(txt)
+                  if (!m) continue
+                  if (m[1] === ymd) turnMarkDate.set(sid, ymd)
+                  break
+                }
+              } catch (e) {}
+            }
         const stamp = turnMarkDate.get(sid) === ymd ? hm : ymd + ' ' + hm
         turnMarkDate.set(sid, ymd)
         lines.push('轮次 ' + t, stamp)
@@ -1615,6 +1762,83 @@ export function apply(ctx) {
       const note = createUserMessage({
         content: [{ type: 'text', text: ['<system-reminder>'].concat(lines, ['</system-reminder>']).join('\n') }],
         source: { kind: 'motion-memory', plugin: 'motion-memory', form: 'notice', summary: 'turn-mark #' + t },
+      })
+      return { kind: 'enter', messages: [...decision.messages, note] }
+    } catch (e) {
+      return decision
+    }
+  })
+
+  // 上下文占用提醒（v0.7，规则列表的 remind 档）：
+  //   - 每步用 DSH tokenMeter 量当前占用，除以当前模型实际 contextWindow 得百分比；
+  //     只按百分比，不设 64K 等绝对档位表；窗口 <128K 不自动发周期提醒。
+  //   - 只在向上越过一档时注入一次；占用下降（压缩）后重置；首次观察只建立基准，
+  //     避免进程重启/插件重载时立刻补一条旧提醒。
+  //   - 不调用任何模型；模型窗口按 provider/model 缓存 5 分钟。
+  //   - 授权与规则动作无关：提醒对已授权/未授权模型都发。
+  const contextRemindState = new Map()  // sid → { model: provider/model, level: 已越过的最高提醒档 }
+  const contextWindowCache = new Map()  // provider/model → { window, at }
+  ctx.on('agent/pre-step', async ({ agent, signal, modelSelection }, next) => {
+    const decision = await next()
+    if (decision.kind === 'reject') return decision
+    if (cfg().inject === false) return decision
+    if (isSubagentSession(agent)) return decision
+    try {
+      const c = (cfg() && cfg().compress) || {}
+      if (c.enabled === false) return decision
+      const thresholds = remindThresholds(normalizeCompressRules(c.rules))
+      if (!thresholds.length) return decision
+      const sid = agent && (agent.id || (agent.session && agent.session.id))
+      if (!sid) return decision
+      const modelId = resolveModelIdentity(agent, modelSelection, null)
+      if (!modelId.provider || !modelId.model) return decision
+      let meter = null
+      try { meter = ctx.get('tokenMeter') } catch (e) { meter = null }
+      if (!meter || typeof meter.measure !== 'function') return decision
+      let measurement = null
+      try { measurement = meter.measure(agent.session) } catch (e) { return decision }
+      const totalTokens = Number(measurement && measurement.totalTokens) || 0
+      if (!(totalTokens > 0)) return decision
+      const modelKey = modelId.provider + '/' + modelId.model
+      const now = Date.now()
+      let win = 0
+      const cached = contextWindowCache.get(modelKey)
+      if (cached && now - (cached.at || 0) < 300000) win = Number(cached.window) || 0
+      else {
+        const llmSvc = llm || (function () { try { return ctx.get('llm') } catch (e) { return null } })()
+        if (!llmSvc || typeof llmSvc.resolveModelInfo !== 'function') return decision
+        const info = await llmSvc.resolveModelInfo(modelId.provider, modelId.model, signal)
+        win = Number(info && info.context && info.context.contextWindow) || 0
+        if (!(win > 0)) return decision
+        if (contextWindowCache.size > 100) contextWindowCache.clear()
+        contextWindowCache.set(modelKey, { window: win, at: now })
+      }
+      if (!(win > 0)) return decision
+      const percent = (totalTokens / win) * 100
+      const prevState = contextRemindState.get(sid)
+      const prevLevel = (prevState && prevState.model === modelKey) ? prevState.level : null
+      const crossed = crossedRemindThreshold(percent, thresholds)
+      if (win < CONTEXT_REMIND_MIN_WINDOW) {
+        // 小窗口不周期提醒；仍记基准，换大窗口后不会误补
+        contextRemindState.set(sid, { model: modelKey, level: crossed })
+        if (contextRemindState.size > 400) contextRemindState.clear()
+        return decision
+      }
+      const adv = advanceRemindLevel(prevLevel, percent, thresholds)
+      contextRemindState.set(sid, { model: modelKey, level: adv.level })
+      if (contextRemindState.size > 400) contextRemindState.clear()
+      if (!adv.inject) return decision
+      const authorized = isModelAuthorized(modelId.provider, modelId.model, c.authorizedModels)
+      const lines = [
+        '<system-reminder>',
+        '运动记忆·上下文提醒：当前上下文约占 ' + Math.round(percent) + '%（当前模型窗口 ' + Math.round(win / 1024) + 'K，已越过 ' + adv.inject + '% 档）。',
+        '较早的轮次仍在上下文中；如果任务阶段已经完成，可先用 memory_turn_mark 标记要点，再用 memory_compress_commit(dryRun=true) 预演，确认后 dryRun=false 提交。'
+          + (authorized ? '当前模型已获授权，可直接提交。' : '当前模型未获授权，提交时会先请求用户确认（仅本次允许）。'),
+        '</system-reminder>',
+      ]
+      const note = createUserMessage({
+        content: [{ type: 'text', text: lines.join('\n') }],
+        source: { kind: 'motion-memory', plugin: 'motion-memory', form: 'notice', summary: 'context-remind ' + adv.inject + '%' },
       })
       return { kind: 'enter', messages: [...decision.messages, note] }
     } catch (e) {
@@ -1736,7 +1960,7 @@ export function apply(ctx) {
         try { if (state.currentStep && state.currentStep.has(session)) step = state.currentStep.get(session) || 0 } catch (e) {}
         try {
           if (agentId.indexOf('preset:') === 0) await mergeLegacyOwners(agentId).catch(() => {})
-          return await run(args || {}, { session, turn, step, agent: agentId, _execAgent: agent, modelProvider, modelName, toolContext: name })
+          return await run(args || {}, { session, turn, step, agent: agentId, _execAgent: agent, modelProvider, modelName, toolContext: name, signal: exec && exec.signal, callId: exec && exec.callId })
         }
         catch (e) { return { ok: false, text: '运动记忆错误: ' + (e && e.message || String(e)) } }
       },
@@ -1748,9 +1972,9 @@ export function apply(ctx) {
   //      → 有模型则总结合并输出；无模型原样返回；模型报错正常返回+报错信息
   // 1. 查询（普通查询 = 纯文件读取：活跃 + 必要 + 重要/周期关键词 + 最近事件。不调模型）
   // 深度增强（调模型整合）仅 enhance=true 时触发，默认关
-  tool('memory_query', '运动记忆·查询/回忆：开工总览（默认：必要+当前活跃+索引+最近事件）；keyword=匹配记忆标题列表；open=阅读指定标题（关联展开+历史记录）；openTurn=按轮次定位对话（会话id@轮次[:step|:tailN|:user|:last]，支持 1,3,5-8 多轮与分号多会话，:user 只看用户最省）；recent=最近事件条数；enhance=true 深度增强。跨智能体查询流程：① 先 agents=true 列出所有可用智能体概览（显示 id+DSH 显示名，如 preset:cordis（创造模式），及各自重要/事件/周期记忆量）→ ② 再 ownerKey=preset:xxx（概览中的 id）配合 keyword=词 / open=标题 / recent=n 定向查询该智能体的关键词、周期、事件记忆文件；ownerKey=all 查询所有智能体。纯文件读取不调模型（enhance 除外）。sessions=true 列最近会话（按智能体分组、时间倒序，可用 days/agent/page/limit 收窄）；openTurn 只给会话 id（或 @）时列该会话最近轮次（24h 内优先、倒序、turns 每页）。', {
+  tool('memory_query', '运动记忆·查询/回忆：开工总览（默认：必要+当前活跃+索引+最近事件）；keyword=匹配记忆标题列表；open=阅读指定标题（重要区/补充区都查；补充区读后自动拉起回重要区并更新当前活跃关键词；关联展开+历史记录）；openTurn=按轮次定位对话（会话id@轮次[:step|:tailN|:user|:last]，支持 1,3,5-8 多轮与分号多会话，:user 只看用户最省）；recent=最近事件条数；enhance=true 深度增强。跨智能体查询流程：① 先 agents=true 列出所有可用智能体概览（显示 id+DSH 显示名，如 preset:cordis（创造模式），及各自重要/事件/周期记忆量）→ ② 再 ownerKey=preset:xxx（概览中的 id）配合 keyword=词 / open=标题 / recent=n 定向查询该智能体的关键词、周期、事件记忆文件；ownerKey=all 查询所有智能体。纯文件读取不调模型（enhance 除外）。sessions=true 列最近会话（按智能体分组、时间倒序，可用 days/agent/page/limit 收窄）；openTurn 只给会话 id（或 @）时列该会话最近轮次（24h 内优先、倒序、turns 每页）。', {
     keyword: { type: 'string', description: '匹配词：列出重要/周期记忆标题中包含该词（或内容包含）的条目' },
-    open: { type: 'string', description: '阅读指定标题的记忆文件（展开关联+历史记录）' },
+    open: { type: 'string', description: '阅读指定标题：当前与归档都查；归档读取后自动移回重要区并更新活跃关键词（展开关联+历史记录）' },
     openTurn: { type: 'string', description: '按轮次定位历史对话（低开销，不必全读原文）：会话id@轮次（整轮）；会话id@轮次:stepN|:stepN-M（步数段）；会话id@轮次:tailN（用户要求+末尾N步）；会话id@轮次:user（只看用户说了什么，最省）；会话id@轮次:last（用户要求+模型末步输出）。多值：会话id@1,3,5-8（逗号/区间）；多会话：会话a@1-3; 会话b@7,9（分号分隔，可各自带视图后缀）。被压缩过的轮次会自动附「第 n 次压缩 · 轮次 a-b」索引（只给编号，不给摘要正文）；子代理用 S 编号（与压缩产物「子代理名录」同号）：S3@1-40:last = 第 3 个子代理的全程摘录，sub:S3@5 = 它的第 5 轮。会话段还可写 parent / ^（上一级会话）或 root（顶层会话），如 parent@12:full、root@last' },
         keys: { type: 'string', description: 'openTurn 专用：叠加「本轮概况」之外的内容。逗号分隔可多项。内置关键词（含中文别名）：stats/概况 = 在原文视图之外追加概况；only/只看概况 = 只要概况、不要原文；steps/步时间 = 每步开始时间；detail/明细 = 原生与未认领工具的指令明细；all/全部 = 所有已注册插件的解读 + 明细。插件自定义 key 直接写名字（如 ci.symbols）。不填时：默认视图（用户+末尾步）自带概况，原文视图不附任何段。' },
     recent: { type: 'integer', description: '返回最近 n 条事件记忆总览（默认取配置 recentOverviewN）' },
@@ -2038,7 +2262,11 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
     'dryRun=true（默认）：计算压缩计划并逐条对账，返回轮次分配、体积、标记统计与 5 条校验结果；不写表层。',
     'dryRun=false：真正写入。需 compress.enabled=true 且 backend=digest，且 5 条校验全部通过；',
     '                 写盘走两条互补路径（自动选）：轮次内有 open turn → compactRegion；轮次外（命令入口）→ compactNow。',
-    '                 writePath 字段会回报实际走了哪条；区间为原生全前缀 [surface[0], cutoff]，append 待批次 4。',
+    '                 writePath 字段会回报实际走了哪条；区间为原生全前缀（跳过受保护的初始 system/message），append 待批次 4。',
+    '授权与审批（v0.7）：授权看当前模型（provider/model）。deepseek-account 下的模型默认已授权；其他模型需在设置页加入压缩授权列表。',
+    '                 已授权模型直接写入；未授权模型在 dryRun=false 写入前会通过 DSH 内置审批请求用户「本次允许」，只有 allowed-once 才继续，',
+    '                 拒绝/取消/审批不可用/策略 never 都不写盘（fail-closed），且不产生持久授权。dryRun=true 预演永远不请求审批。',
+    '                 手动 /mmcompact 命令不需要审批（由用户本人发起）。',
     '预算/模式来自配置 compress.budget（默认 15000）、compress.mode（dynamic / trunc-dynamic / trunc）。',
     '什么时候该用：① 用户说「压一下 / 太长了」；② 上下文快满且你判断前面若干轮不必再原文回顾；③ 已用 memory_turn_mark 标过 fold/keep。',
     '建议顺序：先 dryRun（默认）看分配与 5 条校验 → 满意再 dryRun=false 写入。标记是正交能力，不标也能压（按默认规则分配）。',
@@ -2167,7 +2395,7 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
 
       // 第 3 步：五条校验全部通过才写（dryRun 只报，这里阻断）
       // fitRender：产物必须 ≤ 预算（标题/轮次前缀/末步标签都占 token，按超出量回缩座位预算）
-      // nativeFullRange：批次 3 走引擎原生 [surface[0], cutoff]，中间丢弃不构成切洞
+      // nativeFullRange：批次 3 走引擎原生全前缀（跳过受保护的初始 system/message），中间丢弃不构成切洞
       let pending = computePlan({ ...planInput, fitRender: true, nativeFullRange: true })
       // onLimit 接入（v15）：到极限时按配置 
       //   stop → 直接放弃；to-trunc-dynamic / to-trunc → 自动换方案重算一次；ask → 只提示
@@ -2206,6 +2434,49 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
       const agent = meta && meta._execAgent
       if (!agent) return { ok: false, text: '无法取得当前 agent' }
 
+      // 第 4.5 步：模型授权 / DSH 内置审批（仅「模型工具入口 + 实际写入 + 未授权模型」走审批）
+      //   - 手动 /mmcompact 命令（含旧 mmcompress）、dryRun=true、已授权模型都不审批。
+      //   - 授权看模型：provider=deepseek-account 隐式授权；其余查 compress.authorizedModels。
+      //   - 只有 allowed-once 才继续；rejected/cancelled/unavailable/策略 never/审批服务缺失
+      //     一律 fail-closed，不写盘。审批结果不产生任何持久授权（长期允许只能在设置页加入列表）。
+      const isModelToolEntry = viaCmd !== 'mmcompact' && viaCmd !== 'mmcompress'
+      const modelId = resolveModelIdentity(agent, null, { provider: meta && meta.modelProvider, model: meta && meta.modelName })
+      const authCfg = (cfg() && cfg().compress) || {}
+      if (!dry && isModelToolEntry && !isModelAuthorized(modelId.provider, modelId.model, authCfg.authorizedModels)) {
+        const label = modelId.provider ? (modelId.provider + (modelId.model ? '/' + modelId.model : '')) : '（无法判定当前模型）'
+        const reason = 'memory_compress_commit 写入会话压缩：当前模型 ' + label
+          + ' 未在授权列表（原 ' + fmtNum(pending.rawTotal) + ' tok，预算 ' + fmtNum(pending.data.budget) + ' tok）'
+        const displayReason = '压缩当前会话上下文？仅本次允许，拒绝后不写入。当前模型：' + label
+        let approval = null
+        try { approval = ctx.get('approval') } catch (e) { approval = null }
+        if (!approval || typeof approval.request !== 'function') {
+          return {
+            ok: false,
+            text: '✘ 未写入：审批服务不可用，无法请求用户允许（未授权模型的压缩需用户确认；'
+              + '可改用 /mmcompact 手动压缩，或在设置页把当前模型加入授权列表）',
+          }
+        }
+        let outcome = ''
+        try {
+          const req = { agent, toolName: 'memory_compress_commit', reason, displayReason }
+          if (meta && meta.signal) req.signal = meta.signal
+          if (meta && meta.callId) req.callId = meta.callId
+          outcome = await approval.request(req)
+        } catch (e) {
+          const m = String((e && e.message) || e || '')
+          const hint = /open turn/i.test(m) ? '（审批必须在进行中的轮次内请求）' : ''
+          return { ok: false, text: '✘ 未写入：审批请求失败' + hint + '：' + m }
+        }
+        if (!approvalOutcomeAllowed(outcome)) {
+          const outcomeLabel = approvalRejectionText(outcome)
+          return {
+            ok: false,
+            text: '✘ 未写入：' + outcomeLabel + '。仅 allowed-once 才继续；本次没有产生任何持久授权。'
+              + '需要长期允许请在设置页把当前模型加入压缩授权列表；也可由用户手动执行 /mmcompact。',
+          }
+        }
+      }
+
       // 装补丁：force=true 不看配置里的 backend —— 命令语义就是「用记忆插件方案压」。
       // 同时把本次算出的最终 mode / 预算 / marks（含模型预选）交给 patch，
       // 因为 summarize 里的计划是 patch 内部重算的，不传会退回配置值、丢掉模型选择。
@@ -2236,13 +2507,19 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
         clearOnce(sid)
         return { ok: false, text: '✘ 压缩未完成：读不到会话表面节点（agent.session.surface 形状不符）', data: { checks: pending.data.checks } }
       }
-      // 原生手动压缩的选区口径是 [surface[0], surface[n-2]]（留最后一个节点在表外）
+      // 原生手动压缩的选区口径：[首个可压表面节点, surface[n-2]]（留最后一个节点在表外）；
+      // surface[0] 若是受保护的初始 system/message，跳过它（与引擎 selectCompactableRange 一致）
+      const startIdx = firstCompactableIndex(agent, nodes)
       let picked = null
       let endIdx = nodes.length - 2
+      if (endIdx < startIdx) {
+        clearOnce(sid)
+        return { ok: false, text: '✘ 压缩未完成：没有可压缩区间（会话表面节点不足）', data: { checks: pending.data.checks } }
+      }
       // 配对不平衡时往前退几个节点重试：validateSurfaceRegion 会在切点落在
       // 未闭合 tool-call 上时抛错，退一步通常就能找到合法切点
-      for (let attempt = 0; attempt < 12 && endIdx >= 0; attempt++, endIdx--) {
-        picked = await compactWithFallback(engine, agent, nodes[0], nodes[endIdx], {
+      for (let attempt = 0; attempt < 12 && endIdx >= startIdx; attempt++, endIdx--) {
+        picked = await compactWithFallback(engine, agent, nodes[startIdx], nodes[endIdx], {
           logger: ctx.logger,
           sourceCommandId: 'mmcompact',
         })
@@ -2352,7 +2629,7 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
       } catch (e) {}
       // 实际区间与遮蔽量：CompactionResult 的字段名按实测做兼容读取
       const rangeHit = (result && result.shadowedRange) || null
-      const seqFrom = rangeHit && typeof rangeHit.start === 'number' ? rangeHit.start : nodes[0]
+      const seqFrom = rangeHit && typeof rangeHit.start === 'number' ? rangeHit.start : nodes[startIdx]
       const seqTo = rangeHit && typeof rangeHit.end === 'number' ? rangeHit.end : nodes[Math.max(0, nodes.indexOf(seqFrom))]
       const shadowedTok = (result && (result.shadowedTokenCount || (rangeHit && rangeHit.tokens))) || 0
       if (pending.comps.length) {
@@ -2452,6 +2729,10 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
 
   // 命令回报用的配置摘要（只显示在会话的 command 结果节点，不进模型上下文）
   function compressStatusText(meta) {
+    const cc = (cfg() && cfg().compress) || {}
+    const ctxRules = normalizeCompressRules(cc.rules)
+    const statusModel = resolveModelIdentity(meta && meta._execAgent, null, { provider: meta && meta.modelProvider, model: meta && meta.modelName })
+    const statusAuthorized = isModelAuthorized(statusModel.provider, statusModel.model, cc.authorizedModels)
     const pr = compressParams({ provider: meta && meta.modelProvider, model: meta && meta.modelName })
     return [
       '【会话压缩配置】' + (pr.enabled ? '已启用' : '未启用（只能预演，commit 会被拒）') + '｜后端 ' + pr.backend,
@@ -2459,8 +2740,9 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
         + (pr.window ? '｜窗口配额 ' + fmtNum(pr.window) : ''),
       '子代理 ' + (pr.includeSubagents ? '收录' : '不收录') + '｜单条 ' + fmtNum(pr.subagentTokens)
         + ' tok｜总量池 ' + fmtNum(pr.subPoolTokens) + ' tok' + (pr.subagentSkipDone ? '｜跳过只回一句完成' : ''),
-      '到上限 ' + pr.onLimit + '｜手动入口 ' + (pr.manualCommand ? '允许' : '禁用')
-        + '｜自动触发 ' + pr.autoTrigger + '（批次 5 未接）',
+      '到上限 ' + pr.onLimit + '｜手动入口 ' + (pr.manualCommand ? '允许' : '禁用'),
+      '上下文规则 ' + (ctxRules.length ? ctxRules.map(r => r.percent + '%' + (r.action === 'auto' ? '自动' : '提醒')).join('｜') : '（空，仅 100% 兜底）')
+        + '｜当前模型授权 ' + (statusAuthorized ? '已授权（模型工具可直接压缩）' : '未授权（模型工具写入会请求用户确认）'),
       '轮标题 ' + (pr.turnMarks ? '带「轮次」' : '只留编号') + (pr.turnMarksTime ? '＋时间' : '')
         + '｜精确引用 ' + (pr.allowPrecis ? '允许' : '禁止'),
       '模型 ' + (pr.model || '（未取到，按 default 档案）')
@@ -3271,6 +3553,29 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
       const ownerKey = (args && args.ownerKey) || (state.lastOwnerKey || '')
       const { obj, path } = await readAgentActive(ownerKey)
       const works = Array.isArray(obj.works) ? obj.works : []
+      // 关键词区：只给仍可解析到活文件的条目可点击路径（findImportant/findArchive 都跳过 tombstone）
+      const keywordItems = []
+      const seenKeyword = {}
+      for (const r of (Array.isArray(obj.refs) ? obj.refs : [])) {
+        const w = r && r.title
+        if (!w || seenKeyword[w]) continue
+        seenKeyword[w] = true
+        let exists = false
+        let filePath = ''
+        let zone = ''
+        const rk = String((r && r.kind) || '').toLowerCase()
+        try {
+          if (rk === 'archive') {
+            const f = await findKeyword(String(w))
+            if (f) { exists = true; filePath = relOf(f.path); zone = f.zone }
+          } else if (rk === '' || rk === 'keyword' || rk === 'important') {
+            const f = await findImportant(String(w))
+            if (f) { exists = true; filePath = relOf(f.path); zone = 'important' }
+          }
+        } catch (e) {}
+        keywordItems.push({ word: String(w), exists, path: filePath, zone })
+        if (keywordItems.length >= 50) break
+      }
       return {
         ok: true,
         data: {
@@ -3278,19 +3583,7 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
           session: (args && args.session) || state.lastSid || '',
           summary: works.length ? String(works[0].text || '').slice(0, 120) : '',
           custom: obj.custom || '',
-          keywords: (function () {
-            // v7：关键词区数据源 = refs（引用指向即主题索引）
-            const seen = {}
-            const out = []
-            for (const r of (Array.isArray(obj.refs) ? obj.refs : [])) {
-              const w = r && r.title
-              if (!w || seen[w]) continue
-              seen[w] = true
-              out.push({ word: String(w), exists: existsSync(p(importantDir(), sanitizeFile(String(w)) + '.json')) })
-              if (out.length >= 50) break
-            }
-            return out
-          })(),
+          keywords: keywordItems,
           works: works.slice(0, 30).map(w => ({ sid: w.sid || '', text: String(w.text || ''), refs: Array.isArray(w.refs) ? w.refs : [], updatedAt: w.updatedAt || '' })),
           lastMemRef: obj.lastMemRef || '', lastAction: obj.lastAction || '', updatedAt: obj.updatedAt || '',
           refs: (obj.refs || []).slice(0, 50),
@@ -3299,6 +3592,11 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
           migrateReport: state.activeMigrateReport || null,
         },
       }
+    },
+    // 清理失活活跃关键词（供界面手动归档后同步；自动归档由 lazyArchive 内部调用）
+    async pruneDeadActiveKeywords(args) {
+      await ready().catch(() => {})
+      return pruneDeadKeywordRefs((args && args.note) || '活跃关键词同步')
     },
     // 活跃文件保存（v4：custom / keywords / works 分块编辑；summary 派生不落盘）
     async activeSave(args) {
@@ -3512,8 +3810,8 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
   // 所以由 compactNow 外层先算好计划（computePlan），按会话 id 暂存在 pendingBySid，
   // summarize 直接取用；compactNow 结束（无论成败）在 finally 里清空。
   //
-  // 只 patch compactNow（手动路径）；compactIfNeeded（自动路径）原样不动 —— 自动路径
-  // 的 summarize 没有 pending，直接转调 origSummarize。
+  // digest 补丁：compactRegion / compactNow / summarize；自动路径的 compactRegion 同样命中 digest 计划。
+  // 规则补丁：installRuleBackend 另包 compactIfNeeded 的 pressure 触发（见 compress-backend.mjs）。
   // 命令里的一次性覆盖：patch 内部会**重算**计划（summarize 拿不到命令手里的 plan），
   // 所以命令里算出的 mode / 预算 / marks（含模型预选）要通过这里让 patch 看见，用完即清。
   const onceBySid = new Map()
@@ -3544,20 +3842,46 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
     const digestWanted = force
       || String(c.backend || '') === 'digest'
       || rows.some(r => r && String(r.backend || '') === 'digest')
-    // force：命令入口自己已经校验过 params.enabled / backend，这里不再用全局配置反驳
-    if (!force && (c.enabled !== true || !digestWanted)) return false
     // desktop 的 preset 把 compaction 放在 isolate group 里，root 的 ctx.get 拿不到 ——
     // findCompactionEngine 会沿 registry 的 fiber.provisions 跨 scope 捞。
     const found = findCompactionEngine(ctx)
     if (!found.engine) {
-      try {
-        if (ctx.logger && typeof ctx.logger.warn === 'function') {
-          ctx.logger.warn('motion-memory: compaction 服务未找到（已 provide：'
-            + (found.names.length ? found.names.join(', ') : '无') + '）')
-        }
-      } catch (e) {}
+      // 只有确实需要装补丁时才警告；默认 native 且未启用时找不到引擎不吵
+      if (force || (c.enabled === true && digestWanted)) {
+        try {
+          if (ctx.logger && typeof ctx.logger.warn === 'function') {
+            ctx.logger.warn('motion-memory: compaction 服务未找到（已 provide：'
+              + (found.names.length ? found.names.join(', ') : '无') + '）')
+          }
+        } catch (e) {}
+      }
       return false
     }
+    // 规则触发与 digest 后端无关：即使 backend=native 也要装规则补丁（只接管普通
+    // pressure 自动压缩的阈值；context-overflow 兜底 / 模型切换路径保持 DSH 原生）。
+    // 规则在每次调用时从 cfg() 现读，设置页改规则后无需重装。
+    try {
+      installRuleBackend({
+        engine: found.engine,
+        logger: ctx.logger,
+        isEnabled: () => {
+          const cc = (cfg() && cfg().compress) || {}
+          return cc.enabled !== false
+        },
+        getRules: () => {
+          const cc = (cfg() && cfg().compress) || {}
+          return cc.rules
+        },
+      })
+    } catch (e) {
+      try {
+        if (ctx.logger && typeof ctx.logger.warn === 'function') {
+          ctx.logger.warn('motion-memory: installRuleBackend failed: ' + String((e && e.message) || e))
+        }
+      } catch (e2) {}
+    }
+    // force：命令入口自己已经校验过 params.enabled / backend，这里不再用全局配置反驳
+    if (!force && (c.enabled !== true || !digestWanted)) return false
     // 幂等由 installDigestBackend 里的 engine.__mmDigestBackend 负责（套娃 patch 会无限递归）
     return installDigestBackend({
       engine: found.engine,
@@ -3584,8 +3908,9 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
   }
 
   ready()
-  // 插件启动末尾装配压缩后端（默认配置未开 → 直接 return，不打补丁）。
-  // 配置是异步读的，所以 ready 前后各试一次（幂等：engine.__mmDigestBackend 挡住重复 patch）。
+  // 插件启动末尾装配压缩后端：规则补丁即使 backend=native 也装（只改 pressure 阈值），
+  // digest 补丁仍按 enabled && backend=digest 决定（默认配置为 native → 不装 digest）。
+  // 配置是异步读的，所以 ready 前后各试一次（幂等：engine.__mmDigestBackend / __mmRuleBackend 挡住重复 patch）。
   const installCompressBackendSafely = () => {
     try { installCompressBackend(ctx) } catch (e) {
       if (ctx.logger && typeof ctx.logger.warn === 'function') {

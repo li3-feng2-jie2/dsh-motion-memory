@@ -27,6 +27,7 @@
  */
 
 import { computePlan, renderText } from './compress-plan.mjs'
+import { normalizeCompressRules, autoThresholdPercent } from './context-rules.mjs'
 
 function msgOf(e) {
   return String((e && e.message) || e)
@@ -103,8 +104,8 @@ export function findCompactionEngine(ctx) {
  *   ② `compactNow(owner=null)`：要求「agent 空闲 + 会话无 open turn」—— 人在输入框里敲
  *      `/mmcompact` 时正是这个状态（命令不在轮次内执行）。
  * 所以先试 ①，命中 `no open turn` 再换 ②。两者选区口径一致：compactNow 内部用
- * `selectCompactableRange(retainTokens=0)`，即从 surface[0] 到「保持 tool 配对平衡的尾节点前一个」，
- * 与调用方给的 [nodes[0], nodes[n-2]] 同义。
+ * `selectCompactableRange(retainTokens=0)`，即从首个可压表面节点（跳过受保护的初始 system/message）到「保持 tool 配对平衡的尾节点前一个」，
+ * 与调用方给的 [首个可压节点, nodes[n-2]] 同义。
  *
  * @param {object} engine 压缩引擎（已装 digest 补丁）
  * @param {object} agent 当前 agent
@@ -155,6 +156,26 @@ export function surfaceNodesOf(agent) {
   } catch (e) {
     return null
   }
+}
+
+/**
+ * 首个可压缩表面节点下标：当前 DSH 的 surface[0] 可能是受保护的初始
+ * system/message（compactRegion / selectCompactableRange 都不替换它）。
+ * 与引擎 systemHead 同口径：仅头节点是 system/message 时跳过一个节点。
+ */
+export function firstCompactableIndex(agent, nodes) {
+  const list = Array.isArray(nodes) ? nodes : []
+  if (!list.length) return 0
+  try {
+    const session = agent && agent.session
+    let head = null
+    if (session && typeof session.eventAt === 'function') head = session.eventAt(list[0])
+    if (!head && session && session.surface && Array.isArray(session.surface.systemNodes)) {
+      if (session.surface.systemNodes.some(n => n && n.seq === list[0])) return 1
+    }
+    if (head && head.type === 'system/message') return 1
+  } catch (e) {}
+  return 0
 }
 
 /**
@@ -312,5 +333,83 @@ export function installDigestBackend(options) {
   engine.summarize = summarizePatched
   engine.__mmDigestBackend = true
   info('motion-memory: digest backend installed (compactRegion + summarize)')
+  return true
+}
+
+/**
+ * 接管 DSH 普通 pressure 自动压缩的触发阈值（规则列表的 auto 档）。
+ *
+ * 为什么要补丁：DSH compaction-basic 在 agent/pre-step 里调用
+ * `compactIfNeeded(agent, 'pressure', signal)` → `compactPressure`，再用
+ * `engine.config.thresholdRatio`（默认 0.8）算阈值。插件的 compress.rules 要让
+ * 用户自定义的 auto 档真正生效，必须改这个判断。最小安全边界：
+ *   - 只拦 trigger==='pressure'；context-overflow（100% 非模型兜底）原样转调原生。
+ *   - 没有 auto 档 → 直接返回 null（不触发规则自动压缩；溢出兜底仍在原生路径）。
+ *   - 模型切换走原生 `compactPressure(agent, switched, signal, true)`，不经过这里，
+ *     因此保留 DSH 自己的阈值与失败语义（不会因调高 auto 档导致切模型失败）。
+ *   - 原生 compactPressure 在第一次 await 之前就读取 this.config 并算出 policy；
+ *     这里只在同步调用窗口内换 config，拿到 promise 后立刻还原，避免影响并发会话。
+ *   - DSH 的 pressureBudget（contextWindow - reservedCompletionTokens - headroomTokens）
+ *     仍会取 min，因此窗口较小时实际触发点可能早于 auto 档；这是保留原生的安全余量，
+ *     不在本补丁里动 headroom（避免摘要请求超出路由窗口）。
+ * 幂等：engine.__mmRuleBackend 挡住重复包装。
+ * @param {{engine:object, getRules?:()=>Array, isEnabled?:()=>boolean, logger?:object}} options
+ * @returns {boolean}
+ */
+export function installRuleBackend(options) {
+  const o = options || {}
+  const engine = o.engine
+  const logger = o.logger || null
+  const warn = (m) => { try { if (logger && typeof logger.warn === 'function') logger.warn(m) } catch (e) {} }
+  const info = (m) => { try { if (logger && typeof logger.info === 'function') logger.info(m) } catch (e) {} }
+  if (!engine || typeof engine.compactIfNeeded !== 'function') {
+    warn('motion-memory: compression engine has no compactIfNeeded; rule backend not installed')
+    return false
+  }
+  if (engine.__mmRuleBackend === true) return true
+  const getRules = typeof o.getRules === 'function' ? o.getRules : () => undefined
+  const isEnabled = typeof o.isEnabled === 'function' ? o.isEnabled : () => true
+  const origCompactIfNeeded = engine.compactIfNeeded.bind(engine)
+
+  engine.compactIfNeeded = async function (agent, trigger, signal) {
+    // 溢出兜底/其它触发：完全保留 DSH 原生逻辑
+    if (trigger !== 'pressure') return origCompactIfNeeded(agent, trigger, signal)
+    let enabled = true
+    try { enabled = isEnabled() !== false } catch (e) {}
+    // 插件压缩总开关关闭时退回 DSH 原生行为（不改变用户没启用本插件时的触发时机）
+    if (!enabled) return origCompactIfNeeded(agent, trigger, signal)
+    let pct = null
+    try { pct = autoThresholdPercent(normalizeCompressRules(getRules())) } catch (e) {}
+    if (pct === null) return null
+    const engineCfg = engine.config
+    if (!engineCfg || typeof engineCfg !== 'object' || typeof engineCfg.thresholdRatio !== 'number') {
+      // 引擎配置形状变了 → 不猜，沿用原生判断
+      return origCompactIfNeeded(agent, trigger, signal)
+    }
+    // resolveCompactSpec 要求 retainTokens < thresholdTokens；按 retainRatio 留一点余量，
+    // 防止用户把 auto 档设得比 DSH 的尾部保留比例还低时直接抛配置错误。
+    const retainRatio = Number(engineCfg.retainRatio)
+    const minRatio = Number.isFinite(retainRatio) ? Math.min(0.99, Math.max(0.02, retainRatio + 0.01)) : 0.02
+    const ratio = Math.min(0.99, Math.max(pct / 100, minRatio))
+    if (Math.abs(ratio - engineCfg.thresholdRatio) < 1e-9) return origCompactIfNeeded(agent, trigger, signal)
+
+    let pendingPromise
+    const prevConfig = engine.config
+    try {
+      engine.config = Object.freeze({ ...engineCfg, thresholdRatio: ratio })
+    } catch (e) {
+      // 引擎实例不让改 config → 不猜，沿用原生阈值
+      warn('motion-memory: cannot override engine.config for rule threshold; using native threshold')
+      return origCompactIfNeeded(agent, trigger, signal)
+    }
+    try {
+      pendingPromise = origCompactIfNeeded(agent, trigger, signal)
+    } finally {
+      try { engine.config = prevConfig } catch (e) {}
+    }
+    return await pendingPromise
+  }
+  engine.__mmRuleBackend = true
+  info('motion-memory: rule backend installed (pressure auto threshold follows compress.rules)')
   return true
 }

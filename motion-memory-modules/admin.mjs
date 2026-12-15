@@ -240,7 +240,7 @@ export function createAdmin(core, deps) {
         lines.push('智能体活跃：' + idx.agents.slice(0, 10).map(a => a.agent + (a.summary ? '：' + a.summary.slice(0, 60) : '')).join('；'))
       }
       if (idx && (idx.refs || []).length) {
-        const kw = (idx.refs || []).filter(r => r.kind === 'keyword').slice(0, 15)
+        const kw = (idx.refs || []).filter(r => r.kind === 'keyword' || r.kind === 'important' || r.kind === 'archive').slice(0, 15)
         if (kw.length) lines.push('关键词：' + kw.map(r => r.title).join('、'))
       }
       const text = lines.join('\n')

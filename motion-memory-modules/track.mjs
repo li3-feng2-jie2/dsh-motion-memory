@@ -8,7 +8,7 @@
  * { scheduleWork, resolveModelConfig, chunkCompress, readStepRange, stepsToText,
  *   readTurnUserText, restoreWorksSegment, ensureSessionWorkSegment,
  *   readAgentActive, writeActive, withSourceRef, buildSessionRef,
- *   reloadConfigIfChanged }。
+ *   reloadConfigIfChanged, pruneDeadKeywordRefs }。
  */
 
 import { estimateTokens } from './chunker.mjs'
@@ -27,7 +27,7 @@ export function createTrack(core, deps) {
     scheduleWork, resolveModelConfig, chunkCompress,
     readStepRange, stepsToText, readTurnUserText,
     restoreWorksSegment, ensureSessionWorkSegment, readAgentActive, writeActive,
-    withSourceRef, buildSessionRef, reloadConfigIfChanged,
+    withSourceRef, buildSessionRef, reloadConfigIfChanged, pruneDeadKeywordRefs,
   } = deps || {}
 
   // ═════════════════════════════════════════════════════════════════════
@@ -737,6 +737,8 @@ export function createTrack(core, deps) {
         await writeJson(moved, o)
         await tombstone(f.path, moved)
       }
+      // 归档后的同步：把已随归档失活的关键词指针从各智能体活跃文件移除
+      if (typeof pruneDeadKeywordRefs === 'function') await pruneDeadKeywordRefs('自动归档同步')
     } catch (e) { console.error('[motion-memory] 懒归档失败: ' + (e && e.message)) }
   }
   // 注册 turn/end 触发（后台执行不阻塞）

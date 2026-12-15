@@ -2044,8 +2044,21 @@ var mmEmpty = { color: 'var(--dsw-alias-label-secondary)', padding: 12, fontSize
         + (rc.turnSpan ? ' · 轮次 ' + rc.turnSpan : '')
         + ' · ' + f(rc.rawTokens) + ' → ' + f(rc.renderedTokens) + ' tok'
         + (rc.droppedCount ? ' · 丢弃 ' + rc.droppedCount + ' 轮' : '')
-      return React.createElement('div', { key: key, style: Object.assign({}, mmItem, { background: 'var(--dsw-alias-bg-layer-1)' }) },
-        React.createElement('div', { style: Object.assign({}, mmItemMeta, { flexShrink: 0 }) }, '压缩留下'),
+      // 与普通轮次/缺失行明显区隔：上下留白 + 上下加粗边框 + 左侧色条 + 标签着色；
+      // 排序逻辑不动（仍按 turnTo 作为独立行插入轮次列表）
+      return React.createElement('div', {
+        key: key,
+        style: Object.assign({}, mmItem, {
+          background: 'var(--dsw-alias-bg-layer-1)',
+          margin: '10px 0',
+          padding: '10px 8px',
+          borderTop: '2px solid var(--dsw-alias-border-l1)',
+          borderBottom: '2px solid var(--dsw-alias-border-l1)',
+          borderLeft: '3px solid var(--dsw-alias-state-success-primary)',
+          borderRadius: 4,
+        }),
+      },
+        React.createElement('div', { style: Object.assign({}, mmItemMeta, { flexShrink: 0, fontWeight: 600, color: 'var(--dsw-alias-state-success-primary)' }) }, '压缩留下'),
         React.createElement('div', { style: { flex: 1, minWidth: 220, cursor: 'pointer' }, onClick: function () { toggleExpanded(key) } },
           React.createElement('div', { style: { fontSize: 12 } }, head),
           open
@@ -2363,11 +2376,11 @@ var mmEmpty = { color: 'var(--dsw-alias-label-secondary)', padding: 12, fontSize
             )
           : (function () {
               // 引用检查：关键词只有对应记忆文件存在才渲染超链接；无文件词显示纯文本（避免点击 404）
-              var kwList = (activeV.keywords || []).map(function (w) { return typeof w === 'string' ? { word: w, exists: false } : { word: String(w.word || ''), exists: !!w.exists } })
+              var kwList = (activeV.keywords || []).map(function (w) { return typeof w === 'string' ? { word: w, exists: false, path: '' } : { word: String(w.word || ''), exists: !!w.exists, path: String(w.path || '') } })
               return React.createElement('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center', fontSize: 12 } },
                 kwList.length
                   ? kwList.slice(0, 40).map(function (w, wi) {
-                      var kwLink = w.exists ? React.createElement('a', { href: 'javascript:void(0)', style: { color: 'var(--dsw-alias-label-primary)', textDecoration: 'underline', cursor: 'pointer' }, onClick: function (e) { e.stopPropagation(); linkClick(w.word, '记忆累积/重要/' + String(w.word).replace(/[\\/:*?"<>|]/g, '_') + '.json') } }, w.word) : React.createElement('span', {}, w.word)
+                      var kwLink = w.exists ? React.createElement('a', { href: 'javascript:void(0)', style: { color: 'var(--dsw-alias-label-primary)', textDecoration: 'underline', cursor: 'pointer' }, onClick: function (e) { e.stopPropagation(); linkClick(w.word, w.path || ('记忆累积/重要/' + String(w.word).replace(/[\\/:*?"<>|]/g, '_') + '.json')) } }, w.word) : React.createElement('span', {}, w.word)
                       return React.createElement('div', { key: wi, style: { display: 'flex', alignItems: 'center', gap: 4, padding: '2px 6px', border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 4, background: 'var(--dsw-alias-bg-layer-1)' } },
                         kwLink,
                         React.createElement('a', { href: 'javascript:void(0)', title: '移除关键词（可随时再加回）', style: { color: 'var(--dsw-alias-label-secondary)', textDecoration: 'none', cursor: 'pointer', fontWeight: 700 }, onClick: function (e) { e.stopPropagation(); removeActiveKeyword(w.word) } }, '×'),

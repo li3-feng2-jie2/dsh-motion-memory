@@ -107,10 +107,12 @@ window.__ModuleLoader__.load({
       var injP = (cfg && cfg.injectUserProfile !== false) ? '随首轮总览注入' : '注入已关闭（仅手动编辑）'
       var injR = (cfg && cfg.injectUserReqs !== false) ? '随首轮总览注入' : '注入已关闭（仅手动编辑）'
 
-      return React.createElement('div', { style: { display: 'flex', flexDirection: 'column', height: '100%' } },
+      // 根容器补 data-conversation-composer-overlay：与记忆页一致，让聊天输入框（composer seat）按 overlay 布局避让
+      return React.createElement('div', { style: { display: 'flex', flexDirection: 'column', height: '100%' }, 'data-conversation-composer-overlay': '' },
         React.createElement('div', { style: { padding: '8px 12px', fontSize: 12, color: 'var(--dsw-alias-label-secondary)', borderBottom: '1px dashed var(--dsw-alias-border-l1)', lineHeight: 1.7, whiteSpace: 'pre-wrap' } },
           '【运动记忆 Motion Memory】本页是运动记忆插件的「用户画像」功能：把「关于用户」和「用户反复强调的要求」沉淀成两份全局记忆文件，跨会话、跨智能体共享，所有智能体在首轮总览时自动载入，用于快速了解你的习惯与偏好（相当于 ChatGPT 记忆中的用户画像 + 自定义指令）。\n\n运动记忆插件完整能力：① 对话跟踪——每个会话的轮次自动总结，沉淀为可溯源的记忆文档（会话@轮次 引用）；② 记忆总览——首轮自动注入必要记忆/活跃关键词/最近会话工作/用户画像；③ 关键词记忆——重要内容一键落档、增量更新、遗忘管理；④ 周期总结——按时间窗口把零散记忆压缩成周期摘要；⑤ 记忆页面——轮次总结/会话记忆/活跃记忆/关键词/周期总结分页浏览编辑。详细说明见「设置 → 运动记忆」页。\n\n本页操作说明：编辑下方两块内容后点击对应“保存”立即写入全局共享文件；注入开关在“设置 → 运动记忆 → 提示词注入”（注入用户画像 / 注入用户要求）。'),
-        React.createElement('div', { style: { flex: 1, overflowY: 'auto', padding: 8 } },
+        // 底部留空：DSH 聊天输入框会覆盖 overlay 底部一截，paddingBottom 避免「用户要求」保存按钮被遮挡
+        React.createElement('div', { style: { flex: 1, overflowY: 'auto', padding: 8, paddingBottom: 90 } },
           React.createElement('div', { style: rowStyle },
             React.createElement('span', { style: labelStyle }, '用户画像（用户习惯 / 背景 / 技术栈 / 协作偏好） · ' + injP),
             React.createElement('textarea', {

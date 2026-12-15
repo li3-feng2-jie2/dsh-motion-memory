@@ -284,7 +284,8 @@ export function createActive(core, deps) {
     const seenAgent = new Set()
     const seenRef = new Set()
     for (const f of list) {
-      if (f.name === 'active.json') continue
+      if (f.name === 'active.json' || !f.name.endsWith('.json')) continue
+      if (/\.backup[-.]/i.test(f.name)) continue
       const o = await readJson(f.path)
       if (!o || isTombstone(o)) continue
       const agent = String(o.agent || f.name.replace(/\.json$/, '') || '').trim()
@@ -322,23 +323,92 @@ export function createActive(core, deps) {
     const ownerKey = (meta && (meta.agent || meta.session)) ? String(meta.agent || meta.session) : ''
     if (!ownerKey) return undefined
     const { obj: act, path } = await readAgentActive(ownerKey)
-    const changed = (lastMemRef !== undefined && lastMemRef !== act.lastMemRef) || (lastAction !== undefined && lastAction !== act.lastAction)
+    let changed = (lastMemRef !== undefined && lastMemRef !== act.lastMemRef) || (lastAction !== undefined && lastAction !== act.lastAction)
+    let refsChanged = false
+    if (Array.isArray(keywords) && keywords.length) {
+      act.refs = Array.isArray(act.refs) ? act.refs : []
+      for (const kw of keywords) {
+        const title = String(typeof kw === 'string' ? kw : (kw && kw.title) || '').trim()
+        if (!title) continue
+        const kind = (kw && typeof kw === 'object' && kw.kind) ? String(kw.kind) : 'important'
+        const ref = (kw && typeof kw === 'object' && kw.ref) ? String(kw.ref) : title
+        const cur = act.refs.find(r => r && r.title === title)
+        if (cur) {
+          if (String(cur.kind || '') !== kind || String(cur.ref || '') !== ref) {
+            cur.kind = kind
+            cur.ref = ref
+            cur.at = nowIso()
+            refsChanged = true
+          }
+        } else {
+          act.refs.push({ title, ref, kind, at: nowIso() })
+          refsChanged = true
+        }
+      }
+      if (refsChanged) act.refs = act.refs.slice(-50)
+    }
+    changed = changed || refsChanged
     if (changed) {
       if (lastMemRef !== undefined) act.lastMemRef = lastMemRef
       if (lastAction !== undefined) act.lastAction = lastAction
       act.history = act.history || []
-      act.history.push(histEntry('update', { ...meta, note: (lastAction || '记忆操作') + (removed ? '（移除）' : ''), keep: true }))
+      act.history.push(histEntry('update', { ...meta, note: (lastAction || (refsChanged ? '活跃关键词更新' : '记忆操作')) + (removed ? '（移除）' : ''), keep: true }))
       act.history = act.history.slice(-50)
       act.updatedAt = nowIso()
       await writeJson(path, act)
+      if (refsChanged) await refreshActiveIndex().catch(() => null)
     }
     return changed ? { obj: act, path } : undefined
+  }
+  // 清理失活活跃关键词指针：只处理 important/keyword/空 kind 的引用；
+  // archive（显式挂回补充区）与 event/daily 引用保留。
+  async function pruneDeadKeywordRefs(note) {
+    const live = new Set()
+    try {
+      for (const f of await listFiles(importantDir(), false)) {
+        const o = await readJson(f.path)
+        if (o && !isTombstone(o) && o.title) live.add(String(o.title))
+      }
+    } catch (e) {
+      return { ok: false, removed: 0, files: 0, text: '扫描重要记忆失败：' + String((e && e.message) || e) }
+    }
+    let files = 0, removed = 0
+    const list = await listFiles(activeDir(), false)
+    for (const f of list) {
+      if (f.name === 'active.json' || !f.name.endsWith('.json')) continue
+      if (/\.backup[-.]/i.test(f.name)) continue
+      let act
+      try { act = await readJson(f.path) } catch (e) { continue }
+      if (!act || isTombstone(act) || !Array.isArray(act.refs) || !act.refs.length) continue
+      const before = act.refs.length
+      act.refs = act.refs.filter(r => {
+        if (!r || !r.title) return true
+        const kind = String(r.kind || '').toLowerCase()
+        if (kind !== '' && kind !== 'keyword' && kind !== 'important') return true
+        return live.has(String(r.title))
+      })
+      const n = before - act.refs.length
+      if (!n) continue
+      removed += n
+      files++
+      act.history = Array.isArray(act.history) ? act.history : []
+      act.history.push(histEntry('update', {
+        agent: 'memory-admin', session: '', turn: 0,
+        note: (note || '活跃关键词同步') + '：移除失活关键词 ' + n + ' 条',
+        keep: false,
+      }))
+      act.history = act.history.slice(-50)
+      act.updatedAt = nowIso()
+      await writeJson(f.path, act)
+    }
+    if (removed) await refreshActiveIndex().catch(() => null)
+    return { ok: true, removed, files }
   }
 
   return {
     activeIndexPath, activeKeyOf, readTurnUserTextRetry, summarySimilar,
     agentActivePath, agentActiveTitle, readAgentActive, withSourceRef,
     pushMergedHistory, queryDayCount, ensureSessionWorkSegment,
-    archiveWorksSegment, restoreWorksSegment, writeActive, refreshActiveIndex, touchActive,
+    archiveWorksSegment, restoreWorksSegment, writeActive, refreshActiveIndex, touchActive, pruneDeadKeywordRefs,
   }
 }

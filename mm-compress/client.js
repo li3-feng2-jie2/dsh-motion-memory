@@ -33,7 +33,12 @@ window.__ModuleLoader__.load({
     var msgStyle = { padding: '6px 2px', fontSize: 11, color: 'var(--dsw-alias-label-secondary)', whiteSpace: 'pre-wrap' }
 
     var BACKEND_OPTS = [['native', 'native（DSH 原生摘要）'], ['digest', 'digest（逐轮摘录）']]
-    var AUTO_OPTS = [['0.8', '0.8（自动触发）'], ['off', 'off（不自动触发）']]
+    // 规则动作只有「自动」「提醒」：不再有「模型自主」档（模型能否直接压缩只由模型授权列表决定）
+    var RULE_ACTION_OPTS = [['auto', '自动'], ['remind', '提醒']]
+    // 默认规则：80% 自动、60% 提醒、40% 提醒（host 侧 sanitizeRules 同一口径）
+    var DEFAULT_RULES = [{ percent: 80, action: 'auto' }, { percent: 60, action: 'remind' }, { percent: 40, action: 'remind' }]
+    // deepseek-account 下的模型默认授权（不写入 authorizedModels，界面显示为已选且不可改）
+    var DEFAULT_AUTH_PROVIDER = 'deepseek-account'
     var LIMIT_OPTS = [
       ['ask', 'ask（到上限给两条路选）'],
       ['to-trunc-dynamic', 'to-trunc-dynamic（动态裁剪）'],
@@ -48,8 +53,8 @@ window.__ModuleLoader__.load({
     }
 
     // 信封与 mm-profile / mm-settings 一致：{ type:'client-request', rpcId, method, payload }
-    function callHost(endpoint, payload) {
-      return fetch(CHANNEL + '/' + endpoint, {
+    function callChannel(channel, endpoint, payload) {
+      return fetch(channel + '/' + endpoint, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -67,6 +72,10 @@ window.__ModuleLoader__.load({
         return full
       })
     }
+    function callHost(endpoint, payload) { return callChannel(CHANNEL, endpoint, payload) }
+    // 模型目录复用「设置 → 运动记忆」的 models RPC（/mmsettings/models）：provider/model 粒度，
+    // 与 /mmcompress/models 同源（settings 默认模型 + llm 目录）；不手工维护模型名。
+    function callModels(payload) { return callChannel('/mmsettings', 'models', payload || {}) }
 
     // 可变参：Section(标题, 提示, ...控件) —— 每个 Section 底下的控件可能不止一个
     function Section(title, hint) {
@@ -97,7 +106,6 @@ window.__ModuleLoader__.load({
       if (row.budget !== undefined && row.budget !== null) parts.push('预算 ' + String(row.budget))
       if (row.hintTokens !== undefined) parts.push('hint ' + String(row.hintTokens))
       if (row.backend) parts.push(row.backend)
-      if (row.autoTrigger) parts.push('触发 ' + row.autoTrigger + '*')
       if (row.allowModelCompress !== undefined) parts.push('模型预选' + (row.allowModelCompress ? '✓' : '✗'))
       if (row.allowPrecis !== undefined) parts.push('精确' + (row.allowPrecis ? '✓' : '✗'))
       if (row.mode) parts.push(row.mode)
@@ -145,6 +153,45 @@ window.__ModuleLoader__.load({
       return out
     }
 
+    // 规则列表口径（与 host 侧 sanitizeRules 一致）：percent 1..99 整数且唯一，action 只有 auto/remind；
+    // 按 percent 倒序。字段缺失 → 默认 80 自动 / 60 提醒 / 40 提醒；显式空数组 → 保留为空。
+    function rulesOf(cfg) {
+      var hasField = !!(cfg && Array.isArray(cfg.rules))
+      var src = hasField ? cfg.rules : DEFAULT_RULES
+      var out = []
+      for (var i = 0; i < src.length; i++) {
+        var r = src[i] || {}
+        var p = Number(r.percent)
+        if (!isFinite(p) || Math.round(p) !== p) continue
+        if (p < 1 || p > 99) continue
+        if (r.action !== 'auto' && r.action !== 'remind') continue
+        var dup = false
+        for (var j = 0; j < out.length; j++) if (out[j].percent === p) { dup = true; break }
+        if (dup) continue
+        out.push({ percent: p, action: r.action })
+      }
+      out.sort(function (a, b) { return b.percent - a.percent })
+      return out
+    }
+
+    // 模型授权：只存非 deepseek-account 的用户选择；按 provider+model 去重。
+    // deepseek-account 下的模型默认允许，由 host 运行时判定，不落配置。
+    function authorizedOf(cfg) {
+      var src = (cfg && Array.isArray(cfg.authorizedModels)) ? cfg.authorizedModels : []
+      var out = []
+      var seen = {}
+      for (var i = 0; i < src.length; i++) {
+        var x = src[i] || {}
+        var p = String(x.provider === undefined || x.provider === null ? '' : x.provider).trim()
+        var m = String(x.model === undefined || x.model === null ? '' : x.model).trim()
+        if (!p || !m || p === DEFAULT_AUTH_PROVIDER) continue
+        var key = p + '\u0000' + m
+        if (seen[key]) continue
+        seen[key] = true
+        out.push({ provider: p, model: m })
+      }
+      return out
+    }
     function Page() {
       var cfgS = React.useState(null)
       var cfg = cfgS[0]
@@ -212,14 +259,15 @@ window.__ModuleLoader__.load({
       }
       React.useEffect(function () { load() }, [])
       React.useEffect(function () {
-        callHost('models', {}).then(function (v) { if (v && v.providers) setModels(v) }).catch(function () {})
+        callModels({}).then(function (v) { if (v && v.providers) setModels(v) }).catch(function () {})
+        expandModels() // 模型授权列表需要完整模型目录；快路径先显示，expand 命中 30 分钟缓存
         callHost('diagnostics', {}).then(function (v) { if (v) setDiag(v) }).catch(function () {})
       }, [])
 
       function expandModels() {
         if (expandedModelsRef.current) return
         expandedModelsRef.current = true
-        callHost('models', { expand: true }).then(function (v) { if (v && v.providers) setModels(v) }).catch(function () {})
+        callModels({ expand: true }).then(function (v) { if (v && v.providers) setModels(v) }).catch(function () {})
       }
 
       // 三态确认：prefs[key] 为真 → 直接执行；否则弹浮层（确认 / 取消 / ☑ 不再询问）
@@ -321,6 +369,155 @@ window.__ModuleLoader__.load({
         commitRowField(row, 'models', list)
       }
 
+      // ── 模型授权：只存非 deepseek-account 的用户选择；deepseek-account 默认允许、不落配置 ──
+      function toggleAuthorized(provider, model, checked) {
+        if (saving || provider === DEFAULT_AUTH_PROVIDER) return
+        var key = provider + '\u0000' + model
+        var list = authorizedOf(c).filter(function (x) { return (x.provider + '\u0000' + x.model) !== key })
+        if (checked) list.push({ provider: provider, model: model })
+        patchLocal({ authorizedModels: list })
+        saveCompress({ authorizedModels: list }, (checked ? '已授权模型 ' : '已取消授权模型 ') + provider + '/' + model)
+      }
+
+      // ── 规则列表：percent 1..99 唯一，按百分比倒序保存；动作只有 auto/remind ──
+      function saveRules(next, doneMsg) {
+        var sorted = next.slice().sort(function (a, b) { return b.percent - a.percent })
+        patchLocal({ rules: sorted })
+        saveCompress({ rules: sorted }, doneMsg || '规则已保存')
+      }
+      function addRule() {
+        var cur = rulesOf(c)
+        var used = {}
+        cur.forEach(function (r) { used[r.percent] = true })
+        var percent = 0
+        var patterns = [20, 40, 60, 80]
+        for (var pi = 0; pi < patterns.length; pi++) {
+          if (!used[patterns[pi]]) { percent = patterns[pi]; break }
+        }
+        if (!percent) {
+          for (var pv = 1; pv <= 99; pv++) { if (!used[pv]) { percent = pv; break } }
+        }
+        if (!percent) { setMsg('规则已占满 1..99 的所有百分比，无法再添加'); return }
+        saveRules(cur.concat([{ percent: percent, action: 'remind' }]), '已新增 ' + percent + '% 提醒')
+      }
+      function updateRulePercent(index, e) {
+        var cur = rulesOf(c)
+        var row = cur[index]
+        if (!row) return
+        var raw = String(e.target.value || '').trim()
+        var n = Number(raw)
+        if (!raw || !isFinite(n) || Math.round(n) !== n || n < 1 || n > 99) {
+          setMsg('百分比需为 1..99 的整数'); e.target.value = String(row.percent); return
+        }
+        for (var i = 0; i < cur.length; i++) {
+          if (i !== index && cur[i].percent === n) {
+            setMsg('已有 ' + n + '% 的规则，同一百分比只能一条'); e.target.value = String(row.percent); return
+          }
+        }
+        if (n === row.percent) return
+        var next = cur.map(function (r, i) { return i === index ? { percent: n, action: r.action } : r })
+        saveRules(next, '规则已保存：' + row.percent + '% → ' + n + '%')
+      }
+      function updateRuleAction(index, action) {
+        var cur = rulesOf(c)
+        var row = cur[index]
+        if (!row || (action !== 'auto' && action !== 'remind') || action === row.action) return
+        var next = cur.map(function (r, i) { return i === index ? { percent: r.percent, action: action } : r })
+        saveRules(next, '规则已保存：' + row.percent + '% ' + (action === 'auto' ? '自动' : '提醒'))
+      }
+      function deleteRule(index) {
+        var cur = rulesOf(c)
+        var row = cur[index]
+        if (!row) return
+        askConfirm('rule-delete', '删除规则 ' + row.percent + '%（' + (row.action === 'auto' ? '自动' : '提醒') + '）？', function () {
+          var next = cur.filter(function (r, i) { return i !== index })
+          saveRules(next, '已删除规则 ' + row.percent + '%')
+        })
+      }
+
+      // 模型授权列表：分组展示 DSH 模型目录里的 provider / model；deepseek-account 显示为已选且不可取消
+      function renderAuthModels() {
+        var authList = authorizedOf(c)
+        var authSet = {}
+        authList.forEach(function (x) { authSet[x.provider + '\u0000' + x.model] = true })
+        var els = []
+        var sawDefaultProvider = false
+        ;(models.providers || []).forEach(function (p) {
+          var provider = String((p && p.provider) || '')
+          if (!provider) return
+          var ms = Array.isArray(p.models) ? p.models : []
+          if (!ms.length) return
+          var isDefault = provider === DEFAULT_AUTH_PROVIDER
+          if (isDefault) sawDefaultProvider = true
+          els.push(React.createElement('div', { key: 'prov-' + provider, style: { marginBottom: 8 } },
+            React.createElement('div', { style: { fontSize: 12, fontWeight: 600, marginBottom: 4 } },
+              provider + ((p.displayName && p.displayName !== provider) ? '（' + p.displayName + '）' : '') + (isDefault ? ' · 默认允许（不可取消）' : '')),
+            React.createElement('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '4px 14px' } },
+              ms.map(function (m) {
+                var model = String(m)
+                var key = provider + '\u0000' + model
+                var checked = isDefault ? true : !!authSet[key]
+                return React.createElement('label', {
+                  key: key,
+                  style: { display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, opacity: isDefault ? 0.7 : 1, cursor: isDefault ? 'default' : 'pointer' },
+                  title: isDefault ? 'deepseek-account 下的模型默认允许，不能在这里取消' : (checked ? '已授权：可直接发起压缩' : '未授权：发起压缩时会请求你确认（本次允许 / 拒绝）'),
+                },
+                  React.createElement('input', {
+                    type: 'checkbox', style: { width: 14, height: 14 },
+                    checked: checked, disabled: saving || isDefault,
+                    onChange: function (e) { toggleAuthorized(provider, model, !!e.target.checked) },
+                  }),
+                  model,
+                )
+              }),
+            ),
+          ))
+        })
+        if (!sawDefaultProvider) {
+          els.push(React.createElement('div', { key: 'deepseek-note', style: hintText }, 'deepseek-account（DeepSeek 账号）下的模型默认允许，无需勾选（当前模型目录未列出该 provider）。'))
+        }
+        if (!els.length) els.push(React.createElement('div', { key: 'empty', style: hintText }, '当前模型目录为空。'))
+        return React.createElement('div', null, els)
+      }
+
+      // 规则列表：行 = 百分比 + 动作（自动/提醒）；100% 非模型兜底只在没有自动档时显示为只读行
+      function renderRules() {
+        var list = rulesOf(c)
+        var hasAuto = false
+        for (var ai = 0; ai < list.length; ai++) if (list[ai].action === 'auto') hasAuto = true
+        var rows = [
+          React.createElement('div', { key: 'rule-head', style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', marginBottom: 4 } }, '百分比（1..99） · 动作'),
+        ]
+        list.forEach(function (r, idx) {
+          rows.push(React.createElement('div', { key: 'rule-' + r.percent, style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6, fontSize: 12 } },
+            React.createElement('input', {
+              type: 'number', min: 1, max: 99, step: 1,
+              style: Object.assign({}, inputStyle, { width: 70 }),
+              defaultValue: String(r.percent), disabled: saving,
+              onBlur: function (e) { updateRulePercent(idx, e) },
+            }),
+            React.createElement('span', { style: { fontSize: 12 } }, '%'),
+            React.createElement('select', {
+              style: Object.assign({}, inputStyle, { width: 90 }), value: r.action, disabled: saving,
+              onChange: function (e) { updateRuleAction(idx, e.target.value) },
+            }, optList(RULE_ACTION_OPTS)),
+            React.createElement('button', { style: dangerBtn, disabled: saving, title: '删除该规则', onClick: function () { deleteRule(idx) } }, '✕'),
+          ))
+        })
+        if (!hasAuto) {
+          rows.push(React.createElement('div', { key: 'rule-fallback', style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6, fontSize: 12, padding: '4px 8px', borderRadius: 4, background: 'var(--dsw-alias-bg-layer-1)', border: '1px dashed var(--dsw-alias-border-l1)' } },
+            React.createElement('span', { style: { fontWeight: 600 } }, '100%'),
+            React.createElement('span', null, '非模型压缩（只读兜底）'),
+            React.createElement('span', { style: hintText }, '规则中没有「自动」档时生效；不可编辑。'),
+          ))
+        }
+        rows.push(React.createElement('div', { key: 'rule-add', style: { marginTop: 4 } },
+          React.createElement('button', { style: smallBtn, disabled: saving, onClick: addRule }, '+ 添加规则'),
+        ))
+        return React.createElement('div', null, rows)
+      }
+
+
       if (!cfg) {
         return React.createElement('div', { style: { padding: 16, fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } }, msg || '加载中…')
       }
@@ -373,13 +570,6 @@ window.__ModuleLoader__.load({
             style: Object.assign({}, inputStyle, { width: 110 }), value: row.backend || '',
             onChange: function (e) { commitRowField(row, 'backend', e.target.value || undefined) },
           }, React.createElement('option', { value: '' }, '跟随默认'), optList(BACKEND_OPTS)),
-        ))
-        fields.push(React.createElement('label', { key: 'autoTrigger', style: { display: 'flex', alignItems: 'center', gap: 4, fontSize: 11 } },
-          React.createElement('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, '触发*'),
-          React.createElement('select', {
-            style: Object.assign({}, inputStyle, { width: 110 }), value: row.autoTrigger || '',
-            onChange: function (e) { commitRowField(row, 'autoTrigger', e.target.value || undefined) },
-          }, React.createElement('option', { value: '' }, '跟随默认'), optList(AUTO_OPTS)),
         ))
         fields.push(React.createElement('label', { key: 'allowModelCompress', style: { display: 'flex', alignItems: 'center', gap: 4, fontSize: 11 }, title: '开：压缩前先让模型对该批轮次做 fold / keep / precis 取舍，没列到的轮次仍按方案自动分配（不改压缩方案）；关：直接按方案分配，可用 /mmcompact model 临时开' },
           React.createElement('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, '模型预选'),
@@ -505,15 +695,11 @@ window.__ModuleLoader__.load({
               },
             }, optList(BACKEND_OPTS)), 'native 走 DSH 原生摘要压缩；digest 由本插件接管，逐轮摘录（用户话 + 末步）。'),
           ),
-          Section('② 触发', '自动触发阈值、手动命令、压缩前的模型预选。带 * 的「自动触发」属批次 5，当前只存不生效。',
-            SRow('自动触发 *', React.createElement('select', {
-              style: Object.assign({}, inputStyle, { width: 200 }), value: c.autoTrigger || '0.8', disabled: saving,
-              onChange: function (e) {
-                var v = e.target.value
-                patchLocal({ autoTrigger: v })
-                saveCompress({ autoTrigger: v }, '触发阈值已保存（批次 5 未接，暂不生效）')
-              },
-            }, optList(AUTO_OPTS)), '⚠ 只存配置，当前不会自动触发：自动压缩路径仍由 DSH 原生按 80% 生效；本插件的压缩由 /mmcompact 或模型工具手动发起。'),
+          Section('② 模型授权', '模型授权决定「谁可以直接发起压缩」：已授权模型调用 memory_compress_commit 时不再逐次审批；未授权模型发起压缩时会弹出 DSH 内置审批（仅「本次允许 / 拒绝」，本次允许不产生持久授权）。deepseek-account（DeepSeek 账号）下的模型默认允许；其他/本地模型默认不授权，勾选后保存生效。授权只影响模型主动压缩，不改变下面的自动/提醒规则；「模型预选」是压缩时让模型取舍轮次，与授权无关。',
+            renderAuthModels(),
+          ),
+          Section('③ 触发与提醒', '规则按百分比从高到低排列，同一百分比只能有一条，动作只有「自动」「提醒」。提醒按当前模型上下文窗口的百分比计算：默认从 40% 开始、每 20% 提醒一次；窗口小于 128K 的模型不自动提醒。100% 非模型压缩兜底始终存在，仅在规则中没有「自动」档时显示为只读行。',
+            renderRules(),
             SRow('手动命令', Check({
               checked: c.manualCommand !== false, disabled: saving,
               onChange: function (e) {
@@ -529,9 +715,9 @@ window.__ModuleLoader__.load({
                 patchLocal({ allowModelCompress: v })
                 saveCompress({ allowModelCompress: v }, v ? '已开启模型预选：压缩前先让模型重排轮次' : '已关闭模型预选')
               },
-            }), '开启后，每次执行压缩前先让模型对较早的轮次做一次取舍（fold 折成一行 / keep 保全文 / precis 重述），没被列到的轮次仍按所选方案自动分配。代价是每次多一次模型调用；也可以用 /mmcompact model 只对这一次开启。'),
+            }), '开启后，每次执行压缩前先让模型对较早的轮次做一次取舍（fold 折成一行 / keep 保全文 / precis 重述），没被列到的轮次仍按所选方案自动分配。代价是每次多一次模型调用；也可以用 /mmcompact model 只对这一次开启。这与「模型授权」无关：它只影响压缩内容的取舍，不代表允许模型直接发起压缩。'),
           ),
-          Section('③ 预算', '预算可填整数 token（15000）或百分比（30%）。推荐值只做提示，填超不会改动你填的值。',
+          Section('④ 预算', '预算可填整数 token（15000）或百分比（30%）。推荐值只做提示，填超不会改动你填的值。',
             SRow('压缩预算', React.createElement('input', {
               style: Object.assign({}, inputStyle, { width: 140 }), value: budgetDraft, disabled: saving,
               placeholder: '15000 或 30%',
@@ -549,9 +735,9 @@ window.__ModuleLoader__.load({
               },
             }, optList([['dynamic', 'dynamic（动态预算，四档阶梯）'], ['trunc-dynamic', 'trunc-dynamic（截断 + 动态）'], ['trunc', 'trunc（纯截断，不降级）']])), 'dynamic 先用骨架保住每一轮，再把剩余预算从最新轮倒序升级；trunc 只从末尾装，装不下就丢。'),
           ),
-          Section('④ 模型档案', '按模型匹配到不同压缩参数。首行「默认配置」不可删除，负责全部未匹配的模型；其余行可增可删。'
+          Section('⑤ 模型档案', '按模型匹配到不同压缩参数。首行「默认配置」不可删除，负责全部未匹配的模型；其余行可增可删。'
             + '每行从左到右：① 类型名（自己起的分类，仅显示用）② 模型匹配串（必填，逗号分隔，支持通配）③ ＋候选（从已配置模型里挑，也可手填）④ 参数摘要（点开调参）。'
-            + '带 * 的「触发」属批次 5，当前只存不生效；「模型预选」已生效：压缩前先让模型对较早的轮次做一次取舍'
+            + '「模型预选」已生效：压缩前先让模型对较早的轮次做一次取舍'
             + '（fold 折一行 / keep 保全文 / precis 重述），没被列到的轮次仍按方案自动分配，不改变所选方案。',
             React.createElement('div', null,
               React.createElement('div', { style: { display: 'flex', gap: 8, padding: '4px 6px', fontSize: 11, color: 'var(--dsw-alias-label-secondary)', borderBottom: '1px solid var(--dsw-alias-border-l1)' } },
@@ -566,7 +752,7 @@ window.__ModuleLoader__.load({
               ),
             ),
           ),
-          Section('⑤ 提示', '轮次标记里显示 token 数的触发阈值（绝对值，不随预算漂移）。',
+          Section('⑥ 提示', '轮次标记里显示 token 数的触发阈值（绝对值，不随预算漂移）。',
             SRow('hintTokens', React.createElement('input', {
               type: 'number', style: Object.assign({}, inputStyle, { width: 120 }), defaultValue: String(c.hintTokens === undefined ? 1200 : c.hintTokens), key: 'hint-' + String(c.hintTokens), disabled: saving,
               onBlur: function (e) {
@@ -577,7 +763,7 @@ window.__ModuleLoader__.load({
               },
             }), '默认 1200：超过该值的轮次在标记里带具体 token 数，提示模型可以 precis 精简。'),
           ),
-          Section('⑥ 轮次与子轮次', '只影响压缩产物的块头（■ 轮次 N），不参与压缩判断；每轮注入给模型的「轮次 N」是另一套（设置 → 运动记忆 → 提示词注入）。',
+          Section('⑦ 轮次与子轮次', '只影响压缩产物的块头（■ 轮次 N），不参与压缩判断；每轮注入给模型的「轮次 N」是另一套（设置 → 运动记忆 → 提示词注入）。',
             SRow('显示轮次标记', Check({
               checked: c.turnMarks !== false, disabled: saving,
               onChange: function (e) {
@@ -595,7 +781,7 @@ window.__ModuleLoader__.load({
               },
             }), '勾选后块头变成「■ 轮次 12 · 2026-11-24 20:35」；同一块/同一天只写 HH:MM，跨天写完整日期。'),
           ),
-          Section('⑦ 降级', '预算/窗口超限时的处理方式。到上限的判据：全文轮数不够、产物超预算、或真的丢了轮次。',
+          Section('⑧ 降级', '预算/窗口超限时的处理方式。到上限的判据：全文轮数不够、产物超预算、或真的丢了轮次。',
             SRow('超限降级', React.createElement('select', {
               style: Object.assign({}, inputStyle, { width: 220 }), value: c.onLimit || 'ask', disabled: saving,
               onChange: function (e) {
@@ -605,7 +791,7 @@ window.__ModuleLoader__.load({
               },
             }, optList(LIMIT_OPTS)), 'ask = 到上限不自动降级，在压缩结果里给出两条路（/mmcompact model 让模型重排轮次 / trunc 换截断方案）；其余为自动策略。'),
           ),
-          Section('⑧ 子代理', '压缩产物里子代理是主线的一对事件：→ 发起 / ← 汇报，坐标形如 @12:step5（拷贝出来就是合法 openTurn）。这里只控制它花多少钱。',
+          Section('⑨ 子代理', '压缩产物里子代理是主线的一对事件：→ 发起 / ← 汇报，坐标形如 @12:step5（拷贝出来就是合法 openTurn）。这里只控制它花多少钱。',
             SRow('收录子代理', Check({
               checked: c.includeSubagents !== false, disabled: saving,
               onChange: function (e) {
@@ -641,7 +827,7 @@ window.__ModuleLoader__.load({
               },
             }), '仅过滤整段就是「完成/搞定/done」这类短回复的 closing（带去噪线）；长汇报一律保留。'),
           ),
-          Section('⑨ 压缩引擎与最近记录（只读）', '「压缩引擎」是 compaction 服务的接管状态：desktop 的 preset 用隔离作用域放 compaction，插件靠 registry 跨作用域解析；显示「未找到」时压缩一定失败。「已接管」＝写入会走本插件的逐轮摘录。'
+          Section('⑩ 压缩引擎与最近记录（只读）', '「压缩引擎」是 compaction 服务的接管状态：desktop 的 preset 用隔离作用域放 compaction，插件靠 registry 跨作用域解析；显示「未找到」时压缩一定失败。「已接管」＝写入会走本插件的逐轮摘录。'
             + '下面是最近一次真写入的记录（落在「记忆根/.cache/压缩记录/YYYY/MM/」）；完整记录在记忆页「轮次总结」里按轮次调阅。',
             React.createElement('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap' } },
               [['压缩引擎', diag && diag.engine

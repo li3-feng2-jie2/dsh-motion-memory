@@ -14,7 +14,7 @@
 #   package.json（dsh.client.platform=web + exports["./client"]），界面因此正常。
 - insert:
     - id: motion-memory
-      name: dsh-motion-memory
+      name: dsh-motion-memory-bundle
     - id: mm-settings
       name: ./mm-settings/index.js
     - id: mm-profile
