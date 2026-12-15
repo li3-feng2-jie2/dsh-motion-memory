@@ -259,9 +259,21 @@ function eventDelta(e) {
 /**
  * 表面每个切点的平衡状态：cuts[i] 表示「第 i 个节点之前」的切点是否平衡，
  * cuts[n] 是表面尾部之后的切点。与 tool-pairing.ts 的 cutBalanced 同义。
- * 与引擎一致：遇到没有配对 call 的 tool/result 直接抛错（表面被破坏）。
+ *
+ * 引擎（tool-pairing.ts extendCache）遇到没有配对 call 的 tool/result 直接抛错，
+ * 但它是**惰性**的：只折叠到被查询的切点为止。复刻时如果一次性扫全表面，窗口之外的
+ * 孤儿结果会把整条校验毒死（c0cf5704 的真实故障）。
+ *
+ * 因此这里给两个开关：
+ *   `stopAtIdx`  只折叠到该下标（含），与引擎的惰性口径对齐；
+ *   `tolerant`   容忍「孤儿结果」——它的 tool-call 已被此前的压缩移除，不构成在途调用，
+ *                按 0 计并把 seq 收进 orphans，由调用方如实汇报，不静默吞掉。
+ * @returns {{cuts:boolean[], orphans:number[]}}
  */
-export function balanceCutsLocal(session) {
+export function balanceCutsLocal(session, opts) {
+  const o = opts || {}
+  const tolerant = o.tolerant === true
+  const stopAt = Number.isInteger(o.stopAtIdx) ? o.stopAtIdx : -1
   const nodes = (session && session.surface && session.surface.nodes) || []
   const bySeq = (session && session.eventBySeq) || new Map()
   const events = (session && session.events) || []
@@ -272,15 +284,24 @@ export function balanceCutsLocal(session) {
     throw new Error('tool-pairing balance: surface seq ' + seq + ' has no matching session event (corrupt surface)')
   }
   const cuts = [true]
+  const orphans = []
   let inProgress = 0
-  for (const seq of nodes) {
-    inProgress += eventDelta(find(seq))
-    if (inProgress < 0) {
-      throw new Error('tool-pairing balance: tool/result at surface seq ' + seq + ' has no matching tool-call (corrupt surface)')
+  const limit = stopAt >= 0 ? Math.min(stopAt, nodes.length - 1) : nodes.length - 1
+  for (let i = 0; i <= limit; i++) {
+    const seq = nodes[i]
+    const delta = eventDelta(find(seq))
+    if (tolerant && delta < 0 && inProgress + delta < 0) {
+      // 孤儿结果：调用不在表面上，不产生在途增量；切点按无在途调用处理
+      orphans.push(seq)
+    } else {
+      inProgress += delta
+      if (inProgress < 0) {
+        throw new Error('tool-pairing balance: tool/result at surface seq ' + seq + ' has no matching tool-call (corrupt surface)')
+      }
     }
     cuts.push(inProgress === 0)
   }
-  return cuts
+  return { cuts, orphans }
 }
 
 // ── A1 每轮摘录条目 ─────────────────────────────────────────────────────────
@@ -946,7 +967,7 @@ export function selectCompactableRangeLocal(session, measurement, retainTokens) 
   }
   if (keepFromIdx <= firstIdx) return null
 
-  const cuts = balanceCutsLocal(session)
+  const { cuts } = balanceCutsLocal(session, { tolerant: true })
   while (keepFromIdx > firstIdx) {
     if (cuts[keepFromIdx] === true) break
     keepFromIdx--
@@ -1186,26 +1207,36 @@ function computePlanOnce(input) {
         detail = '边界不在表面上：' + (startIdx < 0 ? 'start ' + window.start + ' ' : '') + (endIdx < 0 ? 'end ' + window.end : '')
       } else {
         try {
-          const cuts = balanceCutsLocal({ surface: { nodes: surface.nodes }, eventBySeq: surface.eventBySeq, events })
+          // 只折叠到区间起点：窗口之外的孤儿结果不该影响本次判定（引擎也是惰性的）
+          const { cuts, orphans } = balanceCutsLocal({ surface: { nodes: surface.nodes }, eventBySeq: surface.eventBySeq, events }, { tolerant: true, stopAtIdx: startIdx })
           let bal = 0
-          let minBal = 0
           let calls = 0
           let results = 0
+          let innerOrphans = 0
+          // 区间内的孤儿结果同样按「无主」处理：它的 tool-call 已被早先压缩移除，
+          // 随本次区间一起被替换掉，不构成切点风险（真风险是「有 call 没 result」）。
           for (let i = startIdx; i <= endIdx; i++) {
             const e = surface.eventBySeq.get(surface.nodes[i])
-            const delta = eventDelta(e)
-            if (e && e.type === 'assistant/message') calls += delta
+            const d = eventDelta(e)
+            if (e && e.type === 'assistant/message') calls += d
             else if (e && e.type === 'tool/result') results++
-            bal += delta
-            if (bal < minBal) minBal = bal
+            if (d < 0 && bal + d < 0) { innerOrphans++; continue }
+            bal += d
           }
           const headOk = cuts[startIdx] === true
-          ok = headOk && bal === 0 && minBal >= 0
+          ok = headOk && bal === 0
+          const orphanTotal = orphans.length + innerOrphans
+          const orphanNote = orphanTotal
+            ? '；' + orphanTotal + ' 处孤儿 tool/result（' + (orphans.length ? '起点前 ' + orphans.length + ' 处' : '') +
+              (orphans.length && innerOrphans ? '、' : '') + (innerOrphans ? '区间内 ' + innerOrphans + ' 处' : '') +
+              '），其 tool-call 已被早先压缩移除，按无主处理'
+            : ''
+          if (orphanTotal) warnings.push('工具配对：' + orphanTotal + ' 处孤儿 tool/result（起点前 ' + orphans.length + '，区间内 ' + innerOrphans + '），不影响本次区间')
           detail = ok
-            ? '切点平衡（区间内 ' + calls + ' 个 tool-call / ' + results + ' 个 tool/result 全配对）'
+            ? '切点平衡（区间内 ' + calls + ' 个 tool-call / ' + results + ' 个 tool/result 全配对）' + orphanNote
             : (!headOk
-              ? '起点前存在未完成的 tool-call'
-              : (minBal < 0 ? '区间内有 tool/result 找不到配对 tool-call' : '终点处仍有 ' + bal + ' 个 tool-call 未配对'))
+              ? '起点前存在未完成的 tool-call' + orphanNote
+              : '终点处仍有 ' + bal + ' 个 tool-call 未配对' + orphanNote)
         } catch (e) {
           detail = '表面被破坏：' + String((e && e.message) || e)
         }

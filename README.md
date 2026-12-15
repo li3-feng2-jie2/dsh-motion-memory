@@ -1,6 +1,6 @@
-# 运动记忆（Motion Memory）v0.6.5
+# 运动记忆（Motion Memory）v0.6.6
 
-> 适配 DSH **0.3.0-rc.2**（桌面版）——v0.6.5 修 `surfaceOp` 字段变更（`start/end` → `startSeq/endSeq`）导致的压缩区间替换失效；v0.6.4 起修复界面通道；同时兼容 0.2.x。
+> 适配 DSH **0.3.0-rc.2**（桌面版）——v0.6.6 修工具配对校验（压缩选区在孤儿 tool/result 上误判失败）；v0.6.5 修 `surfaceOp` 字段变更（`start/end` → `startSeq/endSeq`）；v0.6.4 起修复界面通道；同时兼容 0.2.x。
 > DeepSeek Harness（DSH）插件。**两个主力功能**：同会话**上下文压缩**、**会话/轮次查询**。
 > 跨会话记忆仍保留，但目前不重点维护——能用，细节不保证。
 

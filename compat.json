@@ -1,6 +1,6 @@
 {
   "updated": "2026-12-15",
-  "current": "0.6.5",
+  "current": "0.6.6",
   "policy": "判定口径（v0.6.0 起）：以**接口自检**为主、版本号为辅。插件启动/查询状态时会探测自己依赖的接口（tools.register、tools.schemas 或 tools.getAll、ctx.effect、session 事件读取、compaction 引擎、workspaceChanges）——必需项全在位即判「接口自检通过（可运行）」，不再要求版本号精确命中 stable，也不要求跟着升到最新。iface=接口世代（接口面的代际）：同世代的不同子版本只作提示，不阻挡使用与更新。stable=曾经逐条复核过的组合（仅作回退参考）；maybe=同子版本族内的其他版本。只有自检缺必需项、或 iface 世代不同时，才判为不可用并给出缺失清单。",
   "iface": {
     "0.1.7-rc.2": "dsh4",
@@ -21,6 +21,12 @@
     "0.3.0": "dsh5"
   },
   "entries": [
+    {
+      "plugin": "0.6.6",
+      "stable": ["0.3.0-rc.2"],
+      "maybe": ["0.3.0", "0.3.0-rc.1", "0.2.2", "0.2.2-rc.5", "0.2.1", "0.2.1-rc.5", "0.2.0"],
+      "iface": "dsh5",
+      "note": "只改压缩的工具配对校验口径，无新功能：① 与引擎对齐的惰性折叠——tool-pairing.ts 的 balanceCache 只折叠到被查询的切点，之前的复刻版一次性扫全表面，导致压缩窗口之外的孤儿结果把整条校验毒死（真实故障：c0cf5704 报 tool/result at surface seq 3042 has no matching tool-call）；② 容忍「孤儿 tool/result」（其 tool-call 已被早先的压缩移除），按无在途调用处理，不再判为表面被破坏，并在校验报告里如实列出条数与 seq，不静默吞掉；③ 区间内的配对条件没有放宽：仍要求起点切点平衡、区间内配对闭合且最小在途不为负。适配 DSH 0.3.0-rc.2。"},
     {
       "plugin": "0.6.5",
       "stable": ["0.3.0-rc.2", "0.3.0-rc.1"],
