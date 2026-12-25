@@ -1,11 +1,11 @@
 {
     "version": "0.7.0",
     "files": {
-        "COMPAT.md": "sha256:b58ef3e3b55bab3fb6c5a6f6eef293482c8ad8159c55828eda4af9d5a248433f",
+        "COMPAT.md": "sha256:999e3f77ed81fff2e9544030ca75cc00c1bc112d8e8060acc000f53742256b31",
         "LICENSE": "sha256:94a3e788ddff3370d7274338c3e811eb1bb00e4d6614cb6b2dd645324f2d4d17",
-        "README.md": "sha256:02fd1ce00a1362092505a6ffd4053c93f337e10c818f402aa2765a18e27d7828",
+        "README.md": "sha256:f7005c5a521e766c04a8d165f81cc2d543b0ceb68c36a775ff0a7089605a279c",
         "SETTINGS.md": "sha256:b9097f71d9d53fc34454b71b23e2341663d1992bc036d0c1a07ef7443ea95207",
-        "compat.json": "sha256:da765f6ef59892710fec98225fdb93fa5fbc4e0d326dc47963757eb5bf3f7c08",
+        "compat.json": "sha256:9c4dd85edbac2870b4371ccf3a1789f9deb46725894e851ffaf7b8a47cb64548",
         "cordis.patch.yml": "sha256:9e109b18d79f90c23a189d9f3283a64c5e3113565632901716b66980ce622eb4",
         "locale/en.json": "sha256:48d67e6294185de904b847d1663ef26d5be35b2421eaec34aa3b35f295fd0e08",
         "locale/zh.json": "sha256:a65ed1e2ea6a63171f9584a118952ee48599ac46c070a7cba138f7438a451192",
