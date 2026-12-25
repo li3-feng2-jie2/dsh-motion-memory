@@ -399,6 +399,10 @@ window.__ModuleLoader__.load({
       var state10 = React.useState(false)
       var resetPeriodTimer = state10[0]
       var setResetPeriodTimer = state10[1]
+      // v11 外部平台路径状态（chat-paths endpoint）：wb/qw 根目录与 profile 的解析结果
+      var chatPathsS = React.useState(null)
+      var chatPaths = chatPathsS[0]
+      var setChatPaths = chatPathsS[1]
       // 页面内确认浮层（替代 window.confirm：嵌入环境可能被拦截导致点击无反应）
       var confirmS = React.useState(null)
       var confirmState = confirmS[0]
@@ -437,6 +441,7 @@ window.__ModuleLoader__.load({
           callHost('models', {}),
           callHost('mm-update-check', {}),
           callHost('mm-agent-list', {}),
+          callHost('chat-paths', {}),
         ]).then(function (rs) {
           setCfg(rs[0].config || null)
           setIncidents((rs[1].incidents) || [])
@@ -444,6 +449,7 @@ window.__ModuleLoader__.load({
           setProviders(rs[3].providers || [])
           setUpdateInfo(rs[4] || { text: '（版本信息不可用）' })
           setIsoAgentsList((rs[5] && rs[5].items) || [])
+          setChatPaths((rs[6] && rs[6].paths) || null)
         }).catch(function (e) { setMsg('读取失败: ' + String((e && e.message) || e)) })
         callHost('stats', {}).then(function (r) { setStats(r) }).catch(function () {})
       }, [])
@@ -485,6 +491,21 @@ window.__ModuleLoader__.load({
           setToast(function (cur) { return cur && cur.key === key ? null : cur })
         }, 3000)
       }
+      // v11 外部平台路径：修改 chat.wb.root / chat.qw.root / chat.qw.profile 并保存
+      function setChat(sub, k, v) {
+        var base = cfgRef.current || cfg
+        var chat = Object.assign({}, base.chat || {})
+        chat[sub] = Object.assign({}, chat[sub] || {})
+        chat[sub][k] = v
+        var next = Object.assign({}, base, { chat: chat })
+        cfgRef.current = next; setCfg(next); scheduleSave()
+      }
+      function openFolder(path) {
+        callHost('open-folder', { path: path }).then(function (r) {
+          if (r && r.ok === false) showToast(r.text || '打开失败', false)
+        }).catch(function (e) { showToast('打开失败：' + String((e && e.message) || e), false) })
+      }
+
       function persistCfg(c) {
         if (!c) return
         if (mmSaveTimer) { clearTimeout(mmSaveTimer); mmSaveTimer = 0 }
@@ -493,6 +514,7 @@ window.__ModuleLoader__.load({
           var ts = new Date().toTimeString().slice(0, 8)
           setSaveStatus('已保存 ' + ts)
           showToast('✓ 已保存 ' + ts, true)
+            callHost('chat-paths', {}).then(function (r2) { setChatPaths((r2 && r2.paths) || null) }).catch(function () {})
         }).catch(function (e) {
           var err = '保存失败：' + String((e && e.message) || e)
           setSaveStatus(err)
@@ -508,13 +530,7 @@ window.__ModuleLoader__.load({
         var next = Object.assign({}, base, { admin: Object.assign({}, base.admin, Object.defineProperty({}, k, { value: v, enumerable: true, writable: true, configurable: true })) })
         cfgRef.current = next; setCfg(next); scheduleSave()
       }
-      // 活跃索引 score 子对象：{period, event, keyword, floor, threshold, maxRefs}
-      function setIndex(k, v) {
-        var base = cfgRef.current || cfg
-        var next = Object.assign({}, base, { indexScore: Object.assign({}, base.indexScore || {}, Object.defineProperty({}, k, { value: v, enumerable: true, writable: true, configurable: true })) })
-        cfgRef.current = next; setCfg(next); scheduleSave()
-      }
-      // 当前活跃启用得分子对象：{enabled, score, boost}
+      // 挂回/晋升强度事件开关子对象：{enabled}
       function setUsageScore(k, v) {
         var base = cfgRef.current || cfg
         var next = Object.assign({}, base, { activeUsageScore: Object.assign({}, base.activeUsageScore || {}, Object.defineProperty({}, k, { value: v, enumerable: true, writable: true, configurable: true })) })
@@ -556,43 +572,61 @@ window.__ModuleLoader__.load({
       var sections = []
       // ── 基础配置 ────────────────────────────────────────────────
       sections.push(Section('基础配置',
-        Row('记忆根目录', Input({ value: cfg.root || '', onChange: function (e) { set('root', e.target.value) } }), '所有记忆文件存放的文件夹路径'),
-        Row('归档天数', Num({ value: cfg.archiveDays || 30, onChange: function (e) { set('archiveDays', Number(e.target.value) || 30) } }), '记忆文件在 N 天后进入归档压缩'),
-        Row('记忆衰减天数', Num({ value: cfg.decayDays || 30, onChange: function (e) { set('decayDays', Number(e.target.value) || 30) } }), '记忆得分随时间衰减的窗口（天）：查询时越久远的记忆得分越低，超过窗口后降到衰减下限'),
-        Row('总结摘要字数（k token）', Num({ value: cfg.summaryCharsK === undefined ? 2 : cfg.summaryCharsK, onChange: function (e) { set('summaryCharsK', Math.max(1, Number(e.target.value) || 2)) } }), '会话工作的摘要/注入长度预算（k token，换算走内部语言表：中文约 1.5 字/token）。用于：①works 记录链总量预算（超了把最旧记录压缩为"指向+短摘要"）；②对话跟踪注入【本会话现有工作信息】的软字数限制（md 超链接不计入，可略超，输出上限兜底）'),
+        Row('记忆根目录', React.createElement('div', { style: { flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 6 } }, Input({ value: cfg.root || '', onChange: function (e) { set('root', e.target.value) } }), React.createElement('button', { style: btnStyle, title: '在文件管理器中打开当前根目录', onClick: function () { openFolder((stats && stats.root) || cfg.root || '') } }, '打开文件夹')), '所有记忆文件存放的文件夹路径'),
+        Row('总结摘要字数（k token）', Num({ value: cfg.summaryCharsK === undefined ? 2 : cfg.summaryCharsK, onChange: function (e) { set('summaryCharsK', Math.max(1, Number(e.target.value) || 2)) } }), 'works 记录链总量预算（k token，按语言 token 表换算：中文约 1.5 字/token）；超出后把最旧记录压缩为"指向+短摘要"'),
         Collapse({ title: '提示词注入', hint: '会话开始时加载记忆', defaultOpen: false },
           Row('启用提示词注入', Check({ checked: !!cfg.inject, onChange: function (e) { set('inject', e.target.checked) } }), '任何会话启动时自动加载当前活跃、关键词、重要信息记忆；取消则不注入'),
-          Row('注入上限（字节）', Num({ value: cfg.injectLimitBytes || 4096, onChange: function (e) { set('injectLimitBytes', Number(e.target.value) || 4096) } }), '注入总览文本上限（字节），超出后从最早的记录开始截断'),
-          Row('最近事件总览', Num({ value: cfg.recentOverviewN || 3, onChange: function (e) { set('recentOverviewN', Number(e.target.value) || 3) } }), '注入显示最近 n 条会话摘要'),
+          Row('最近会话线索条数', Num({ value: cfg.recentOverviewN || 3, onChange: function (e) { set('recentOverviewN', Number(e.target.value) || 3) } }), '首轮总览「最近会话线索」条数（各智能体 works 每会话最后轮次线索）；也是 memory_query 默认总览的事件条数'),
           Row('注入用户画像', Check({ checked: cfg.injectUserProfile !== false, onChange: function (e) { set('injectUserProfile', e.target.checked) } }), '用户级画像（跨会话跨智能体共享，记忆根/用户画像/用户画像.json）随首轮总览注入；关 = 不注入（仍可用 memory_add / 记忆页编辑）'),
           Row('注入用户要求', Check({ checked: cfg.injectUserReqs !== false, onChange: function (e) { set('injectUserReqs', e.target.checked) } }), '用户级要求（跨会话跨智能体共享，用户要求.json）随首轮总览注入，让不同智能体快速了解用户反复强调的通用要求'),
         ),
         Collapse({ title: '阅读与查询设置', hint: '展开层数 / 历史条数 / 截断', defaultOpen: false },
           Row('关联记忆展开（层数）', Num({ value: cfg.cascadeDepth === undefined ? 3 : cfg.cascadeDepth, onChange: function (e) { set('cascadeDepth', Number(e.target.value) || 0) } }), '读取记忆时按关联引用展开子记忆内容 n 层；0=不展开（默认 3 层）'),
+          Row('关联展开上限（字节）', Num({ value: cfg.injectLimitBytes || 4096, onChange: function (e) { set('injectLimitBytes', Number(e.target.value) || 4096) } }), '读取记忆时【关联展开】文本的字节上限（超出截断）；首轮总览注入不受此限'),
           Row('查询历史显示条数', Num({ value: cfg.queryHistoryN || 0, onChange: function (e) { set('queryHistoryN', Number(e.target.value) || 0) } }), '查看记忆时附带最近 n 条查询记录；0=不附带'),
           Row('增量历史显示条数', Num({ value: cfg.updateHistoryN || 0, onChange: function (e) { set('updateHistoryN', Number(e.target.value) || 0) } }), '查看记忆时附带最近 n 条更新记录；0=不附带'),
           Row('历史分页条数', Num({ value: cfg.historyPageSize || 20, onChange: function (e) { set('historyPageSize', Number(e.target.value) || 20) } }), '查看全部历史时每页加载 n 条'),
           Row('读取截断字符（每侧）', Num({ value: cfg.readTrimChars || 500, onChange: function (e) { set('readTrimChars', Number(e.target.value) || 500) } }), '读取长文本时只保留开头+结尾各 N 字符，中间省略（默认 500）'),
           Row('跨智能体查询', Check({ checked: !!cfg.queryOtherAgents, onChange: function (e) { set('queryOtherAgents', e.target.checked) } }), '开=可跨智能体查询：先列出有哪些其他智能体的记忆（memory_query agents），再指定智能体（ownerKey=preset:xxx）或全部（ownerKey=all）定向查询；关（默认）=只查本智能体'),
         ),
-        Collapse({ title: '活跃索引（得分参数）', hint: '初始分 / 衰减 / 淘汰', defaultOpen: false },
-          React.createElement('div', { style: subHintStyle }, '活跃索引 active.json 的引用得分参数：初始分（周期/事件/关键词）+ 衰减下限 + 淘汰阈值。'),
-          Row('周期初始分', Num({ value: (cfg.indexScore && cfg.indexScore.period) || 5, onChange: function (e) { setIndex('period', Number(e.target.value) || 5) } }), '周期记忆引用初始得分'),
-          Row('事件初始分', Num({ value: (cfg.indexScore && cfg.indexScore.event) || 3, onChange: function (e) { setIndex('event', Number(e.target.value) || 3) } }), '事件记忆引用初始得分'),
-          Row('关键词初始分', Num({ value: (cfg.indexScore && cfg.indexScore.keyword) || 2, onChange: function (e) { setIndex('keyword', Number(e.target.value) || 2) } }), '重要关键词引用初始得分'),
-          Row('衰减下限', Num({ value: (cfg.indexScore && cfg.indexScore.floor !== undefined) ? cfg.indexScore.floor : 0.2, onChange: function (e) { setIndex('floor', Math.max(0, Math.min(1, Number(e.target.value) || 0.2))) } }), '引用得分按时间衰减的最低保留比例（0.2 = 最低保留 20%）'),
-          Row('淘汰阈值', Num({ value: (cfg.indexScore && cfg.indexScore.threshold !== undefined) ? cfg.indexScore.threshold : 0.3, onChange: function (e) { setIndex('threshold', Number(e.target.value) || 0.3) } }), '衰减后得分低于此值则从索引移除'),
-          Row('索引最大条数', Num({ value: (cfg.indexScore && cfg.indexScore.maxRefs) || 50, onChange: function (e) { setIndex('maxRefs', Number(e.target.value) || 50) } }), 'active.json refs 最多保留条数'),
-          Row('事件扫描月份', Num({ value: (cfg.indexScore && cfg.indexScore.scanMonths) || 3, onChange: function (e) { setIndex('scanMonths', Number(e.target.value) || 3) } }), '事件区按年月目录定向扫描的窗口（新→旧，最近 N 个月）'),
+        Collapse({ title: '活跃索引（容量 / 扫描）', hint: '最大条数 / 事件扫描月份', defaultOpen: false },
+          React.createElement('div', { style: subHintStyle }, '强度/衰减/归档策略在 decay / archivePolicy 中（用 memory cmd=config patch 设置）；旧初始分/衰减下限/淘汰阈值已移除。'),
+          Row('索引最大条数', Num({ value: cfg.activeMaxRefs === undefined ? 50 : cfg.activeMaxRefs, onChange: function (e) { set('activeMaxRefs', Math.max(1, Number(e.target.value) || 50)) } }), 'active.json refs 最多保留条数'),
+          Row('事件扫描月份', Num({ value: cfg.eventScanMonths === undefined ? 3 : cfg.eventScanMonths, onChange: function (e) { set('eventScanMonths', Math.max(1, Number(e.target.value) || 3)) } }), '事件区按年月目录定向扫描的窗口（新→旧，最近 N 个月）'),
         ),
-        Collapse({ title: '当前活跃启用得分', hint: '挂回/晋升计分', defaultOpen: false },
-          React.createElement('div', { style: subHintStyle }, '模型通过上下文判断：补充区记忆挂回当前活跃、或移动回重要时触发计分（写入/查询时说明理由）。'),
-          Row('启用', Check({ checked: !!(cfg.activeUsageScore && cfg.activeUsageScore.enabled), onChange: function (e) { setUsageScore('enabled', e.target.checked) } }), '开=阅读挂回/晋升时按分值计分'),
-          Row('单次分值', Num({ value: (cfg.activeUsageScore && cfg.activeUsageScore.score) || 1, onChange: function (e) { setUsageScore('score', Math.max(0, Number(e.target.value) || 1)) } }), '补充区记忆挂回当前活跃，每次 +N 分'),
-          Row('晋升加成倍数', Num({ value: (cfg.activeUsageScore && cfg.activeUsageScore.boost) || 2, onChange: function (e) { setUsageScore('boost', Math.max(1, Number(e.target.value) || 2)) } }), '移动回重要 = 单次分值 × 倍数（短时间多分）'),
-        ),
+        Row('挂回/晋升记录强度事件', Check({ checked: !!(cfg.activeUsageScore && cfg.activeUsageScore.enabled), onChange: function (e) { setUsageScore('enabled', e.target.checked) } }), '开=模型挂回当前活跃 / 晋升回重要时写入 reattach / restore 强度事件；提升系数由 decay.reattachBoost / restoreBoost 决定'),
         Row('活跃变更通知', Check({ checked: cfg.activeNotify !== false, onChange: function (e) { set('activeNotify', e.target.checked) } }), '对话跟踪工具每轮总结后，向其他会话注入记忆变更通知（默认开；关掉后本机各会话不再收到跨会话变更提示）'),
       ))
+
+      // ── 外部平台路径（v11）：WB / QW 两平台路径显示 + 手动修改 + 打开文件夹 ──
+      function chatPathRow(title, sub, key, info, existsHint) {
+        var ok = !!(info && info.exists)
+        var actual = (info && info.root) || ''
+        return Row(title,
+          React.createElement('div', { style: { flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 6 } },
+            Input({
+              placeholder: '留空 = 自动发现',
+              value: ((cfg.chat && cfg.chat[sub] && cfg.chat[sub][key]) || ''),
+              onChange: function (e) { setChat(sub, key, e.target.value) },
+            }),
+            React.createElement('button', { style: btnStyle, title: '在文件管理器中打开当前路径', onClick: function () { if (actual) openFolder(actual) } }, '打开文件夹'),
+          ),
+          React.createElement('span', null,
+            React.createElement('span', { style: { color: ok ? 'var(--dsw-alias-label-primary)' : 'var(--dsw-alias-state-error-primary)' } }, ok ? '✓ 已找到' : '✗ 未找到'),
+            ' 当前路径：' + (actual || '（无）') + (info && info.custom ? '（手动指定）' : '（自动发现）') + (existsHint ? ' · ' + existsHint : ''),
+            ok ? '' : ' · 可在输入框手动填写路径后保存，再点「打开文件夹」确认',
+          ),
+        )
+      }
+      var cpWb = chatPaths && chatPaths.wb
+      var cpQw = chatPaths && chatPaths.qw
+      sections.push(Section('外部平台路径（WorkBuddy / 千问办公）',
+        React.createElement('div', { style: subHintStyle }, 'memory_chat 只读访问 WorkBuddy（wb）与千问办公（qw）会话 / 记忆文档所用的路径；留空 = 自动发现。未找到时可手动填写根目录或 profile（支持 ~ 开头），保存后立即重新检测；「打开文件夹」在文件管理器中查看当前生效路径。'),
+        chatPathRow('WorkBuddy 根目录', 'wb', 'root', cpWb, cpWb ? ('workbuddy.db ' + (cpWb.db ? '✓' : '✗') + ' · projects/ ' + (cpWb.projects ? '✓' : '✗')) : '检测中…'),
+        chatPathRow('千问办公根目录', 'qw', 'root', cpQw, cpQw ? ('data/agents.db ' + (cpQw.agentsDb ? '✓' : '✗')) : '检测中…'),
+        chatPathRow('千问办公 profile', 'qw', 'profile', cpQw ? { root: cpQw.profile, exists: cpQw.profileExists, custom: cpQw.profileCustom } : null, cpQw ? ('engine qwenwork.db ' + (cpQw.engineDb ? '✓' : '✗')) : '检测中…'),
+      ))
+
 
       // ── 记忆管理员（全局参数）──────────────────────────────────
       sections.push(Section('记忆管理员（全局参数）',
@@ -664,8 +698,6 @@ window.__ModuleLoader__.load({
           DescBlock('作用：每个会话按触发间隔把"对话轮次"压成一条记忆，并沉淀经验教训。\n触发：每轮对话结束时检查，按该会话记录的间隔决定是否总结；结果写入该会话的聚合记忆文件（turns[] 累积多轮），教训进重要关键词。\n无模型时：只把用户消息以引用形式累积到"无模型记忆整理"区，可经周期总结转正。'),
           Row('模型配置', React.createElement(ModelConfigBlock, { value: adm.trackModel || {}, global: globalModel, providers: providers, allowNone: true, onChange: function (v) { setA('trackModel', v) } }), '留空字段继承全局管理员模型参数；选「无模型」则不调用模型：每轮结束把该轮用户消息以 [用户消息](会话@轮次) 引用形式累积到无模型记忆整理区（每会话一个文件，标题=会话id，逐行追加），保持原始指向，可经周期总结/模型转正'),
           Row('触发间隔', Num({ value: adm.trackInterval === undefined || adm.trackInterval === null ? 0 : adm.trackInterval, onChange: function (e) { setA('trackInterval', Math.max(0, Number(e.target.value) || 0)) } }), '0=每轮总结；N=每 N 轮总结一次。首次总结时把间隔记录到该会话的记忆文件里，之后该会话按自己的记录判断（配置改了会新增一条记录），跨重启不丢'),
-          CheckRow('修改当前活跃后通知注入', (adm.trackInjectActive === undefined ? false : !!adm.trackInjectActive), function (e) { setA('trackInjectActive', e.target.checked) }, '是：每轮新对话尝试注入当前活跃新变化（摘要，仅此一项）；否（默认）：不注入，模型需要时自行 memory_query，节约输入 token'),
-          Row('摘要注入长度（字符）', Num({ value: cfg.summaryInjectChars || 300, onChange: function (e) { set('summaryInjectChars', Math.max(20, Number(e.target.value) || 300)) } }), '对话跟踪工具更新活跃摘要后，注入其他会话的摘要截取字符数（默认 300，中文语义完整；设小可省 token）'),
           CheckRow('精确到步骤（步骤指向）', adm.trackRefPrecision === 'step', function (e) { setA('trackRefPrecision', e.target.checked ? 'step' : 'turn') }, '勾选 = 溯源准确到 会话@轮次:stepN（高精度，适合强模型）；不勾 = 整轮指向 会话@轮次（默认，适合一般模型）'),
           React.createElement('div', { style: indent },
             React.createElement('div', { style: subHintStyle }, '节约模式（可多选叠加；都不勾 = 读取全部）：'),
@@ -703,6 +735,14 @@ window.__ModuleLoader__.load({
         adm.period ? React.createElement('div', { style: subCard },
           DescBlock('作用：每隔一段时间把"未总结过的事件记忆"批量压缩成一份周期总结，防止事件越积越多。\n触发：后台每分钟检查一次，距上次周期总结 ≥ 设定时长即触发。\n筛选：按影响度（查询次数权重 + 时间衰减）排序取前 N% 或前 N 个。\n输出：周期记忆文件（记录覆盖的事件溯源），已覆盖事件打上 summarizedAt 标记。'),
           Row('模型配置', React.createElement(ModelConfigBlock, { value: adm.periodModel || {}, global: globalModel, providers: providers, onChange: function (v) { setA('periodModel', v) } }), '必须选择模型：留空跟随记忆管理员模型，管理员未配置则周期总结不运行（只有对话跟踪支持无模型）'),
+          CheckRow('自动允许整理申请', !!adm.periodAutoApprove, function (e) { setA('periodAutoApprove', e.target.checked) }, '开=模型调用 memory_organize / 会话内 period_run 时不再弹用户审批直接通过（主动/自动一致）；关=未授权模型发起时弹一次审批（allowed-once）'),
+              Row('整理模式', React.createElement('select', Object.assign({ style: inputStyle, value: adm.periodClueMode || 'auto', onChange: function (e) { setA('periodClueMode', e.target.value); if (mmPersistLatest) mmPersistLatest() } }),
+                React.createElement('option', { value: 'auto' }, '自动（窗口≥门槛才走线索批）'),
+                React.createElement('option', { value: 'clue' }, '线索批（实验性）'),
+                React.createElement('option', { value: 'legacy' }, '旧素材（会话原文）'),
+              ), '线索批：只把会话/关键词/事件坐标给模型，不塞会话原文；结果含【详情记录（会话）】，可用 memory_query open=周期标题 查看再 openTurn 查回原会话。实验性功能，总结质量由模型决定'),
+          Row('单批线索预算（tokens）', Num({ value: adm.periodBatchBudget || 100000, onChange: function (e) { setA('periodBatchBudget', Math.max(2000, Number(e.target.value) || 100000)) } }), '线索模式单批上限（默认 100k）；超出按新→旧分批，完成一批再下一批'),
+          Row('模型窗口门槛（tokens）', Num({ value: adm.periodMinWindow || 1000000, onChange: function (e) { setA('periodMinWindow', Math.max(1000, Number(e.target.value) || 1000000)) } }), '自动模式：总结模型上下文窗口≥该值（默认 1M）才走线索批；不满足则走旧素材方案'),
           Row('周期定时（日 + 时）', React.createElement('div', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
             Num({ value: adm.periodDays || 1, onChange: function (e) { setA('periodDays', Number(e.target.value) || 1) } }),
             React.createElement('span', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } }, '日'),
@@ -757,7 +797,6 @@ window.__ModuleLoader__.load({
               }, '最省 token：只保留末尾 k token'),
               (function () { var v = adm.periodEconomize; return Array.isArray(v) ? v.indexOf('truncated') >= 0 : v === 'truncated' })() ? Row('末尾保留量', KNum({ value: (adm.periodTruncK || 2) * 1000, onChange: function (v) { setA('periodTruncK', Math.round(v / 1000) || 1) } }), 'k token') : null,
             ) : null,
-            Row('工具记忆参与总结', Check({ checked: (adm.periodUseTools === undefined ? true : !!adm.periodUseTools), onChange: function (e) { setA('periodUseTools', e.target.checked) } }), '是否把工具产生的记忆纳入周期总结素材（默认开）'),
             Row('周期智能体（空=全部）', React.createElement('div', { style: { display: 'flex', gap: 4, alignItems: 'center', flexWrap: 'wrap', flex: 1 } },
               (adm.periodAgents && adm.periodAgents.length)
                 ? adm.periodAgents.map(function (a) {

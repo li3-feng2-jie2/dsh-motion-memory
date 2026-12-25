@@ -1,8 +1,10 @@
-# 运动记忆（Motion Memory）v0.6.6
+# 运动记忆（Motion Memory）v0.7.0
 
-> 适配 DSH **0.3.0-rc.2**（桌面版）——v0.6.6 修工具配对校验（压缩选区在孤儿 tool/result 上误判失败）；v0.6.5 修 `surfaceOp` 字段变更（`start/end` → `startSeq/endSeq`）；v0.6.4 起修复界面通道；同时兼容 0.2.x。
+> 适配 DSH **0.3.0-rc.2**（桌面版）——v0.7.0 跨会话记忆重整（实验性）+ 设置页清理：周期总结线索模式、`memory_organize`、`memory_chat`（WorkBuddy/千问办公）、强度半衰期与归档双门槛；v0.6.6 修工具配对校验（压缩选区在孤儿 tool/result 上误判失败）；v0.6.5 修 `surfaceOp` 字段变更；v0.6.4 起修复界面通道；同时兼容 0.2.x。
 > DeepSeek Harness（DSH）插件。**两个主力功能**：同会话**上下文压缩**、**会话/轮次查询**。
-> 跨会话记忆仍保留，但目前不重点维护——能用，细节不保证。
+> 跨会话记忆仍保留，但属于**初版 / 实验性**方案，不重点维护——**部分功能可用、效果尚可（关键词/事件/记忆面板/会话查询）**，周期总结与自动整理依赖模型质量、无法保证结果，建议当辅助，不要当唯一记忆源。
+>
+> **v0.7.0 实验性新增**：周期总结「线索模式」（只给会话/关键词/事件坐标、按 100k tokens 分批；产出【详情记录（会话）】，可用 `memory_query open=` + `openTurn` 查回原会话找线索）、`memory_organize` 申请整理（自动允许/模型授权）、关键词更新自动累积 `会话@轮次:步` 指向。**实验性内容，模型结果不保证**，详见下文。
 
 ## 安装
 
@@ -14,7 +16,7 @@
 | 本地目录 | `dsh plugin --profile <profile> add "D:\path\to\dsh-motion-memory"` |
 | npm | `dsh plugin --profile <profile> add dsh-motion-memory` |
 
-装好后：设置页多「运动记忆」「会话压缩」，对话页多「记忆」「用户画像」；模型侧出现 `memory` / `memory_query` / `memory_add` / `memory_turn_mark` / `memory_compress_commit` 五个工具。
+装好后：设置页多「运动记忆」「会话压缩」，对话页多「记忆」「用户画像」；模型侧出现 `memory` / `memory_query` / `memory_add` / `memory_turn_mark` / `memory_compress_commit` / `memory_chat` / `memory_organize` 等工具。
 升级：`dsh plugin --profile <profile> update dsh-motion-memory`。
 
 ## 一、上下文压缩（主力）
@@ -38,7 +40,17 @@
 - **血统**：`openTurn="parent"` / `"^"` 查上一级、`"root"` 查顶层（子代理回查派发它的会话）。
 - **子代理只读**：`memory_add` / `memory_turn_mark` / `memory_compress_commit` 对子代理直接拒绝，结论回报给上级。
 
-## 附：跨会话记忆（低维护）
+## 三、周期整理 · 线索模式（v13，实验性）
+
+> ⚠ **实验性内容**：整理/总结结果由模型生成，**无法保证准确性**；重要结论请自行用 `openTurn` 核对。该记忆管理方案本身是初版设计，只有一部分功能比较可用。
+
+- **线索模式（`admin.period.clueMode`：`auto`/`clue`/`legacy`）**：不再把周期内会话原文塞进素材，只收集**确定性线索**——会话（末轮线索/轮次范围）、关键词（周期窗口内的创建/更新/查询/挂回 + 触发坐标 `会话@轮次:步`）、事件/无模型/补充区条目；模型只基于线索写「整理情况」并挑关键坐标。
+- **预算与分批**：单批默认 `batchBudgetTokens=100000`（100k tokens），按新→旧排序，超出分批发，完成一批再下一批。`auto` 模式按总结模型上下文窗口判断：`≥ minWindowTokens`（默认 1,000,000 / 1M）才走线索批；不满足（如小模型）走旧素材分块方案，也可强制 `clue` / `legacy`。
+- **详情记录（会话）**：周期文件正文尾部由插件确定性追加 `【详情记录（会话）】`（`会话id@轮次范围`）与 `【关键词溯源】`，并写 `detailRefs` / `sessionTurns` / `links.children` turn 引用。之后 `memory_query open=周期标题` 可只读打开周期总结，再 `openTurn="<会话id>@<轮次>:user|last"` 查回原会话找线索——插件不复制会话正文。
+- **关键词指向会话**：`memory_add kind=keyword` 创建时自动记 `会话@轮次:步`（`sourceChain` + 关联 turn 引用）；`kind=update` 时也会把本轮坐标累积进去（去重）。正文建议附 `[短标题](会话id@轮次[:step])` 链接。
+- **申请整理**：`memory_organize` 申请一次整理授权（设置开启「自动允许整理申请」或当前模型在会话压缩授权列表时直接通过；否则弹用户审批，仅本次允许）；通过后可在会话内 `memory cmd=period_run useSessionModel=true`。后台定时周期无需审批。
+
+## 附：跨会话记忆（初版 / 低维护）
 
 把会话里值得保留的内容沉淀成本地文档，四层结构：
 
@@ -53,6 +65,8 @@
 - **关键词记忆**：写入前查同名 / 近似标题——同一实体更新，不同实体新建并关联。
 - **用户画像**：全局「用户画像」与「用户要求」，跨会话、跨智能体共享，随首轮总览注入；对话页「用户画像」页签可直接查看和编辑。
 - **记忆面板**：轮次总结 / 关键词 / 周期总结分栏，可点击溯源；事件与周期默认只读，防误改。
+
+**初版说明（重要）**：这套跨会话记忆是**初版设计，且带实验性**——其中**关键词 / 事件记忆 / 记忆面板 / 会话轮次查询**等部分比较可用；**周期总结、自动整理、模型总结/消歧、自动归档**等依赖模型质量与新流程的部分**结果无法保证**，可能漏记、错并或空转，请当辅助手段，重要信息自行核对原会话。
 
 **目前不重点维护**：功能可用，但总结质量与细节不保证；建议当辅助，不要当唯一记忆源。
 
@@ -72,6 +86,8 @@
 | `memory_add` | keyword / event / necessary / user_profile / update / edit / forget |
 | `memory_turn_mark` | 压缩意图：fold / keep / precis |
 | `memory_compress_commit` | 压缩预演 / 提交 |
+| `memory_chat` | 外部平台（WorkBuddy / 千问办公）会话与记忆文档只读查询 |
+| `memory_organize` | **实验性**：申请整理/周期总结授权（自动允许或用户审批） |
 
 ## 交流与协作
 

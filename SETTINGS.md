@@ -3,7 +3,6 @@
 > 本文是 [README.md](README.md) 的配套文档：全部配置项、各功能工作原理、引用格式与工具详解。
 
 设置界面入口：DSH 设置页 →「运动记忆」（记忆面板在对话页的「记忆」页签）。
-
 > 所有改动自动保存：文本框/数字框**失焦即保存**，复选框/下拉**改动即保存**，右上角浮窗提示结果。
 
 ---
@@ -13,25 +12,20 @@
 | 配置 | 说明 | 默认 |
 |---|---|---|
 | **记忆根目录** | 所有记忆文件存放的文件夹路径。换路径 = 换一套记忆，历史记忆留在旧目录 | 自动生成 |
-| **归档天数** | 记忆文件在 N 天后进入归档压缩（重要 → 补充区；事件/无模型按年月归档）。数值可带小数 | 30 |
-| **记忆衰减天数** | 记忆得分随时间线性衰减的窗口（天）：窗口内从 100% 降到"衰减下限"，超过窗口保持下限。影响查询排序 | 30 |
-| **总结摘要字数（k token）** | 会话工作的摘要/注入长度预算（k token，换算走内部语言表：中文约 1.5 字/token）。① **works 记录链总量预算**：超了把最旧记录压缩为"指向+短摘要"；② **对话跟踪注入【本会话现有工作信息】的软字数限制**（md 超链接不计入，允许略超，输出上限兜底） | 2 |
+| **总结摘要字数（k token）** | works 记录链总量预算（k token，按语言 token 表换算：中文约 1.5 字/token）；超出后把最旧记录压缩为"指向+短摘要" | 2 |
 | **提示词注入**（折叠） | 会话启动时自动加载记忆总览，让模型"带着记忆开工" | 开 |
 | └ 启用提示词注入 | 开=注入；关=完全不注入，模型需要时自行 `memory_query`（省 token） | 开 |
-| └ 注入上限（字节） | 注入文本总量上限，超出从最早的记录开始截断 | 4096 |
-| └ 最近事件总览 | 首轮总览注入「最近会话工作」显示最近 n 条工作段摘要（各智能体活跃文件 works，按更新时间取最近 n 条） | 3 |
+| └ 最近会话线索条数 | 首轮总览「最近会话线索」条数（各智能体 works，每会话最后轮次线索，按更新时间取最近 n 条）；也是 memory_query 默认总览的事件条数 | 3 |
 | └ 注入用户画像 | 全局用户级画像（记忆根/记忆累积/用户画像/用户画像.json）随首轮总览注入，跨会话跨智能体共享。**不设长度上限**，精简由维护侧保证；关=不注入（仍可 `memory_add` 或「用户画像」页签编辑） | 开 |
 | └ 注入用户要求 | 同上（用户要求.json）：用户反复强调的通用要求 | 开 |
 | **阅读与查询设置**（折叠） | 工具读取记忆时的行为 | — |
 | └ 关联记忆展开（层数） | 阅读一条记忆时，按关联引用展开子记忆 n 层（0=不展开）。层数越多上下文越全也越费 token | 3 |
+| └ 关联展开上限（字节） | 读取记忆时【关联展开】文本的字节上限（超出截断）；首轮总览注入不受此限 | 4096 |
 | └ 查询/增量历史显示条数 | 阅读记忆时附带最近 n 条查询/更新记录（0=不附带），用于理解记忆演变 | 5/5 |
 | └ 历史分页条数 | 查看全部历史时每页加载 n 条 | 20 |
 | └ 读取截断字符（每侧） | 读长文本时只保留开头+结尾各 N 字符，中间省略 | 500 |
 | └ 跨智能体查询 | 开=可查询其他智能体的记忆；关（默认）=只查本智能体 | 关 |
-| **活跃索引得分参数**（折叠） | 当前活跃文件里引用条目的得分机制 | — |
-| └ 周期/事件/关键词初始分 | 三类记忆被引用进当前活跃时的初始得分（周期 5 / 事件 3 / 关键词 2） | 5/3/2 |
-| └ 衰减下限 | 得分随时间衰减的最低保留比例（0.2 = 最低保留 20%） | 0.2 |
-| └ 淘汰阈值 | 衰减后得分低于此值则从索引移除 | 0.3 |
+| **活跃索引（容量 / 扫描）**（折叠） | 当前活跃 refs 的容量与事件扫描窗口（配置键 `activeMaxRefs` / `eventScanMonths`；得分/衰减/归档已改用 `decay` 半衰期模型与 `archivePolicy`，用 `memory cmd=config patch` 设置） | — |
 | └ 索引最大条数 | 当前活跃 refs 最多保留条数 | 50 |
 | └ 事件扫描月份 | 事件区按年月目录定向扫描的窗口（新→旧，最近 N 个月） | 3 |
 | **活跃变更通知** | 对话跟踪每轮总结后，向其他会话注入"记忆有更新"的通知（关掉后各会话不再收到跨会话变更提示） | 开 |
@@ -64,8 +58,6 @@
 | **启用对话跟踪** | 主开关 | 关 |
 | **模型配置** | 独立模型（留空继承管理员）；选「**无模型**」则不调模型，只把用户消息以引用形式累积到"无模型记忆整理"区，可经周期总结转正 | 继承 |
 | **触发间隔** | 0=每轮总结；N=每 N 轮总结一次。**首次总结时把间隔记录到该会话的记忆文件里（trackMeta）**，之后该会话按自己的记录判断；改配置后换回继续对话，会新增一条记录，跨重启不丢 | 0 |
-| **修改当前活跃后通知注入** | 开=每轮尝试向其他会话注入当前活跃新变化；关（默认）=不注入，模型需要时自行查询，省 token | 关 |
-| **摘要注入长度** | 注入其他会话的摘要截取字符数 | 300 |
 | **精确到步骤** | 勾=溯源精确到 `会话@轮次:stepN`（高精度，适合强模型）；不勾=整轮指向 `会话@轮次`（一般模型即可） | 关 |
 | **节约控制** | 读取轮次内容时的裁剪方式，省 token：`不看工具使用和输出` = 只留用户+assistant 文本；`只保留用户消息+末尾 k` = 最省（用户消息 + 末尾 k token） | 都关 |
 | └ 截断保留量 | 「只保留末尾 k」的 k 值 | 2k |
@@ -102,7 +94,10 @@
 | **周期影响度** | 按影响度（查询次数权重 + 时间衰减，30 天线性 100%→20%）排序取前 N% 或前 N 个 | 100% |
 | **总结方案** | 决定素材范围（见下） | 方案1 |
 | **方案3 运行参数** | 「跳过工具输出」「只保留末尾 k token」（+ k 值）：读取**未总结轮次**原文时的节约参数，**持久生效**（不只是本次） | 都关 |
-| **工具记忆参与总结** | 是否把工具产生的记忆纳入周期总结素材 | 开 |
+| **自动允许整理申请**（v13 实验性） | 开=模型调用 `memory_organize` / 会话内 `period_run` 时不再弹用户审批；关=未授权模型发起时弹一次（allowed-once）。主动/自动一致；后台定时无需审批 | 关 |
+| **整理模式**（v13 实验性） | `auto`=总结模型窗口 ≥ 门槛才走线索批；`clue`=强制线索批；`legacy`=旧会话原文素材 | auto |
+| **单批线索预算**（v13 实验性） | 线索模式单批 tokens 上限，超出按新→旧分批发，完成一批再下一批 | 100000 |
+| **模型窗口门槛**（v13 实验性） | auto 模式判断阈值；≥该值（1M）走线索批，否则旧方案（如小模型） | 1000000 |
 
 三种方案：
 - **方案1（省 token）**：仅收拢事件记忆（+无模型整理区 + **补充区关键词**——被遗忘/移补充到补充区的关键词也纳入素材，防止遗忘导致信息彻底丢失），适合记忆量小、求快的场景；
@@ -150,12 +145,21 @@
 
 ### 首轮总览注入（提示词注入）
 
-会话首轮自动注入 `<system-reminder>运动记忆·会话总览</system-reminder>`，结构：
+会话首轮自动注入 `<system-reminder>运动记忆·会话总览</system-reminder>`，分三块（v10 整理）：
+
+**① 【记忆状态】**
 - **必要记忆**：本智能体活跃文件的「自定义设定」（agent.md 语义，手动维护、对话跟踪不覆盖）；为空不显示；
-- **当前活跃关键词**：本智能体活跃 keywords（指针，指向重要记忆；不设数量上限，靠"与近期会话工作相关"维护）；
-- **待总结提醒**：按对话跟踪状态区分——未开启：大段工作完成后请自行总结（写入当前会话 works；该会话无对应事件记忆时创建并写入同样轮次总结）；已开启：跟踪自动总结，不需全部自行总结；
-- **最近会话工作**：各智能体活跃文件 works 最近 n 条摘要（条数用「最近事件总览」配置）；
-- **记忆使用约定**：内置使用指引。
+- **用户画像 / 用户要求**：全局用户级文件（跨智能体共享），按注入开关显示；
+- **活跃关键词**：本智能体活跃 refs 派生的关键词指针（不设数量上限）；
+- **归档关键词**：只报「有 / 无」（有则附 `memory(cmd=recall_past)` 入口），避免活跃关键词为空时模型不去翻归档区；
+- **最近会话线索**：各智能体活跃文件 works 的最近 n 条（每会话仅最后轮次信息，条数用「最近会话线索条数」配置），一条一行 `- [sid8] 标题 · 文本`；标题直接从 DSH 会话日志 `session/title` 读取（进程内缓存 10 分钟，只对最近 n 条取），读不到时回退 works.title，再没有则省略标题。
+- **隔离通知**（仅发生隔离事件时）。
+
+**② 【使用约定】**：「场景 → 调用」短句（继续旧工作/关键词指针/写入/更新/长期要求/事件/遗忘/挂回/程序自动维护），只写场景与工具名，参数细节留给工具描述，不重复。
+
+**③ 上下文管理**：按当前模型是否在压缩授权列表，给授权/未授权两种写法之一；压缩后重注时末尾附一次性压缩说明。
+
+> 已删除：对话跟踪状态分支（未开启/已开启两句）、⚠ 待总结提醒（空白工作段，程序已不再预建空段）。
 
 > 重要记忆标题列表不再注入（v6）：本体用 `memory_query` 按需查询；模型看到活跃关键词指针后，判断与当前聊天相关时用 `memory_query open`（带关联展开，默认 3 层）主动挂载详情。
 
@@ -190,7 +194,7 @@
 - `kind=update`：更新已有关键词记忆（diff + **mergeDated 默认自动合并日期变体** + forgetIndexes 遗忘历史）
 - `kind=edit`：**用户明确确认后**修改任意记忆文件（含事件/周期等只读文件，必须 `force=true`）
 - `kind=forget`：主动遗忘移入补充区（可 `restore` 捡回）
-- `kind=reattach`：模型通过上下文判断后挂回/晋升——补充区记忆与会话工作强相关时挂回当前活跃（或 `promote=true` 移动回重要），触发「当前活跃启用得分」计分（设置页可配分值/加成）
+- `kind=reattach`：模型通过上下文判断后挂回/晋升——补充区记忆与会话工作强相关时挂回当前活跃（或 `promote=true` 移动回重要），触发强度提升（reattach 历史事件；系数 decay.reattachBoost；需在设置页开启「挂回/晋升记录强度事件」activeUsageScore.enabled，关=只挂载不计分）
 
 规则：重要内容先落关键词，当前活跃里再指向它；更新活跃时同步整理 keywords 块（移除过时/重复，保持与近期工作相关）；引用必须真实溯源，禁止编造。
 
@@ -271,3 +275,96 @@
 **本机 DSH 版本从哪来**（决定「可更新至」算不算得出来）：`DSH_VERSION` 环境变量 → 插件目录逐级上溯的 `node_modules/@deepseek-ai/dsh` → 源码树根 `package.json` → 桌面版 `app.asar` → `<home>/dsh-runtimes/*/runtime.json` 的 `desktopVersion` → `<home>/profiles/<profile>/node_modules` → `<home>/profiles/node_modules`。
 
 最后两级是旧安装形态的兜底，其中 `<home>/profiles/node_modules` 是多个 profile 共用的老树，版本可能极旧（本机实测残留 0.1.2-alpha.1，而桌面实为 0.2.1-rc.5）—— 上溯时**主动跳过**它，改由 `runtime.json` 判定，否则适配门会一直显示「不在适配表」、更新目标算不出来。自 v0.6.2 起生效。
+
+## 十二、记忆强度与衰减归档（v7）
+
+跨会话记忆（重要关键词池）改用「稳定度 S（半衰期，天）+ 保持率 R」模型：`R = 0.5^(闲置天数 / S)`。配置在 `decay` / `archivePolicy` 两个对象，用 `memory cmd=config patch` 设置（设置页暂无逐项 UI；旧 `indexScore` 已移除，其中 maxRefs / scanMonths 迁到顶层 `activeMaxRefs` / `eventScanMonths`，旧配置仍回退读取）。
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `decay.s0` / `decay.sMax` | 7 / 180 | 默认初始半衰期 / 上限（天） |
+| `decay.s0ByKind` | keyword 14 · event 7 · period 7 · works 5 · no-model 3 | 按 kind 的初始半衰期 |
+| `decay.alpha` | 0.3 | 提取增益：每次打开 `S ← S·(1 + alpha·ln(1+Δ天))`（间隔重复，封顶 sMax） |
+| `decay.beta` | 2 | 扩充系数：extend `S += min(14, beta·ln(1+净增字符))`；refine 减半 |
+| `decay.correctPenalty` | 0 | correct 扣减（天）；默认 0 不加分 |
+| `decay.restoreFloor/restoreBoost/reattachBoost/cooldownDays` | 14 / 1.2 / 1.1 / 7 | 拉回加成与冷却窗 |
+| `archivePolicy.enabled` | true | 关 = 不做容量归档 |
+| `archivePolicy.maxItems` | 200 | 重要池容量上限（条，pinned/protected 也计入容量） |
+| `archivePolicy.idleDays` | 30 | 闲置下限（自最后有效活动起算，不含曝光） |
+| `archivePolicy.keepRatio` | 0.25 | 保持率 R 低于此值才可归档 |
+| `archivePolicy.batchMax` | 20 | 单次最多归档条数 |
+
+归档行为：池内条数超过 `maxItems` 时，按 `R` 升序（同 R 更旧优先）挑出满足 `闲置 ≥ idleDays 且 R < keepRatio` 的条目，最多 `batchMax` 条移入 `补充/`，写 `location: archive` 与 history（含 S/R/闲置天数）。对象带 `lock: 'pinned'`（永不淘汰）或 `lock: 'protected'`（不参与容量归档）时跳过。
+
+`updateKind`：`kind=update` 的 history 现在记录更新语义类型（`extend / refine / correct / merge / reinforce / trim / link / unknown`）。模型可用 `memory_add(kind='update', updateType='correct')` 显式指定；不传则程序按前后内容自动判定（append/前缀→extend，有增有删→refine，净减→trim，净 0 替换→correct，内容未变→reinforce，合并变体→merge）。
+
+曝光观测：`memory_query(keyword=...)` 命中的前 10 条会写 `lastSeenAt` / `exposureCount`（按天去重），**不参与**强度评分与闲置判定。
+
+
+## 十三、会话工作线索与压缩记录（v8/v9）
+
+- **会话工作（works）**：每会话只保留一条「最后轮次线索」，按 sid 覆盖；不再做多轮整合，也不再由模型用 op 维护。
+  - 对话跟踪总结成功时，`track.mjs` 取 `res.content` 首条非空行（≤160 字）+ `sid@turn` 来源链接写入 works。
+  - 无记忆插件工具使用的轮次（turn/end 事件流未见到 `memory / memory_query / memory_add / memory_turn_mark / memory_compress_commit` 调用），由 `fillTurnClue` 从会话记忆文件聚合生成一行线索写入 works。
+- **线索生成顺序**（`fillTurnClue`）：
+  1. 读会话记忆文件 `记忆累积/YYYY/MM/<sid>.json`：按时间直拼路径（当月 → works 更新月 → 上月），拿 `turns[]` 与 `compressions[]`；
+  2. 若有压缩记录 → 前缀提醒 `压缩N次(至#M)`；正文取 `turns[]` 最新一条的首句（来源链接指向该总结轮次）；
+  3. 无 `turns[]` → 关键词溯源条件：`sourceChain / links.children` 含 `sid@` 的关键词标题作为「主题：…」线索；
+  4. 再无 → 轮次查询 `last` 视图（用户 + 末步）兜底（仅在无总结/无关键词时读会话日志）；
+  5. 若该会话本轮已有线索（文本含 `sid@turn`）则不覆盖。
+- **压缩记录**：`memory_compress_commit` 成功（tool 与 `/mmcompact` 共用）时，`recordSessionCompression` 把最小定位信息写入会话记忆文件：`compressions[]` 追加 `{ n, at, turnFrom, turnTo }`（保留最近 50 条），并更新 `compressCount`、`lastCompressTurn`、`history`。不存压缩正文（正文靠 `memory_query(openTurn="sid@turn[:step]")` 回看，避免占用上下文预算）。`.cache/压缩记录` 原审计账本继续写入供记忆页/设置页调阅。
+- 会话记忆文件尚无（未开跟踪/从未总结）时，写压缩记录会建最小聚合文件（`turns: []`，`hasTrackSummary` 仍判未总结）。
+
+
+## 十四、外部会话与记忆文档（v11）：memory_chat
+
+新增 `memory_chat` 工具（`memory_query(openTurn="wb:…"/"qw:…")` 同套路由）：只读访问 WorkBuddy（wb）与千问办公（qw）的会话记录与两平台记忆文档，不建索引、不改平台库、不进首轮注入。
+
+### 配置（`chat`，可用 `memory cmd=config patch` 覆盖；子字段按字段合并，不会覆盖其他平台/文档路径）
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `chat.wb.root` | `~/.workbuddy` | WorkBuddy 根（`workbuddy.db` + `projects/<slug>/*.jsonl`） |
+| `chat.qw.root` | `%APPDATA%/QwenWorkCN` | 千问办公 desktop 根（`data/agents.db`） |
+| `chat.qw.profile` | `~/.qwenworkcn` | 千问办公 profile（`awareness/main/`、`.harness/flash-cli/qwenwork/qwenwork.db`） |
+| `chat.wbMemory.paths` | `[]` | 追加的 WB 文档文件/目录 |
+| `chat.qwMemory.paths` | `[]` | 追加的 QW 文档文件/目录 |
+
+### 会话 ref（与 ci chat 同形，视图对齐 openTurn）
+
+`wb:<会话id>@轮次:视图` / `qw:<会话id>@轮次:视图`（`dsh:<id>@…` 前缀等价于不带前缀；会话 id 可写前缀）。
+- 视图：`last`（缺省）/ `user` / `full` / `tailN` / `stepN[-M]`
+- 多轮 `wb:<id>@1,3,5-8:last`；多会话 `wb:<id1>@3:last; qw:<id2>@last`；`@last` = 最后一轮；只给 `wb:<id>`（无 `@`）= 最近 30 轮只看用户（倒序输出，新→旧）
+- 输出复用 turn-digest 的 `formatTurnSpec`：`轮次 3 [18:49:15 → 18:49:39]｜用户：…` / `末步 1：…`
+- 平台数据：WB = `workbuddy.db`（sessions 元数据）+ `projects/<slug>/<id>.jsonl`（message/ai-title 事件）；QW = `agents.db`（chats/messages 列表与回退）+ `qwenwork.db`（engine 步级，按 cwd==directory 匹配同目录全部顶层 session（按 time_created 升序合并、轮次统一重编号；单轮用满上下文时 QW 会另起顶层 session 接着聊，只取最新会丢旧轮次），user 文本用 desktop 投影 `searchable_text` 按 ±60s 校正）
+- 设置页「外部平台路径」：显示 WB 根目录 / QW 根目录 / QW profile 的生效路径与存在性（workbuddy.db、projects/、data/agents.db、engine qwenwork.db），可手动覆盖 `chat.wb.root` / `chat.qw.root` / `chat.qw.profile`（留空=自动发现）并一键「打开文件夹」。
+
+
+### 记忆文档 ref（两平台分开）
+
+- `wb_memory:<文档>@<节号或标题片段>`：`~/.workbuddy/{MEMORY.md,SOUL.md,IDENTITY.md,USER.md,BOOTSTRAP.md}`、`memory/*.md`、`personal/MEMORY.md`（`user-*-personal/MEMORY.md`）、`ws/*.md`（当前会话工作区 `.workbuddy/memory/`）；按 `##` 分节。
+- `qw_memory:<文档>@<节号>`：`~/.qwenworkcn/awareness/main/{MEMORY.md,USER.md,AGENTS.md}`（`§` 分节）与 `memory/YYYY-MM-DD.md`（按 `<!-- memory-chat:<chatId> -->` … `<!-- /memory-chat:<chatId> -->` 切块，块带 chatId + `## Session: 标题`）。
+- 不给 `@` 列章节目录；正文输出形如 `【wb_memory MEMORY.md § 2/9 · 标题】`。
+
+### op
+
+- `list`（默认）：列会话（`app=wb|qw|all`、`days` 默认 7 / 0=全部、`limit`、`page`；`app=wb_memory|qw_memory` 时等价 `docs`）
+- `read`：`ref=…`（上两节语法）
+- `docs`：列记忆文档（文件、节数、大小、时间）
+- `search`：`q=关键词` 搜两平台文档的节（返回节号、片段；QW memory-chat 块标 `chat=<chatId>`）
+- `status`：各平台路径/可用性（sqlite 可用性、会话数、jsonl 数、engine 是否在）
+
+> 降级：`node:sqlite` 不可用时 WB 列表走 `projects/*.jsonl` 扫描、QW 报不可用；WB/QW 记忆文档只读文件不依赖 sqlite。
+> 只读：SQLite 用 `readOnly` 打开，不 checkpoint、不写平台库；不进入首轮注入（按需查询）。
+
+## 十五、周期线索模式与整理申请（v13，实验性）
+
+> ⚠ 实验性内容：整理/总结结果由模型生成，**无法保证准确性**。跨会话记忆体系为初版设计，其中关键词/事件/记忆面板/会话查询较可用，周期总结与自动整理请当辅助并自行核对原会话。
+
+- **线索模式**（`admin.period.clueMode = auto|clue|legacy`，默认 auto）：
+  - 输入只有确定性线索，不读会话原文：① 周期内会话（末轮线索来自 works + 轮次范围）② 关键词（周期窗口内 history 的 create/update/query/reattach/restore 与触发坐标 `会话@轮次:步`）③ 未总结事件/无模型/补充区条目；
+  - 线索按**新→旧**排序，按 `batchBudgetTokens`（默认 100k）分批，顺序处理完一批再下一批（避免一次塞爆/触发上下文压缩）；
+  - auto 模式按总结模型 `contextWindow ≥ minWindowTokens`（默认 1M）判定走线索批；不满足走旧素材分块（legacy），也可在设置页强制；
+  - 产物正文尾部由插件确定性地追加 `【详情记录（会话）】`（`会话id@轮次范围`）与 `【关键词溯源】`；周期文件新增 `detailRefs / clueMode`，并写 `links.children` turn 引用；`memory_query open=周期标题` 只读打开，再用 `openTurn="会话id@轮次:user|last"` 查回原会话；
+  - `memory_organize`（实验性）= 申请一次整理授权：设置「自动允许整理申请」开启、或当前模型已在 `compress.authorizedModels`（deepseek-account 隐式授权）/管理员 → 直接通过；否则 `approval.request`（仅 `allowed-once`）。通过后 10 分钟内同会话 `memory cmd=period_run useSessionModel=true` 免重复审批；
+  - 关键词：`memory_add kind=keyword` 自动写 `会话@轮次:步`（sourceChain + 关联 turn）；`kind=update` 自动把本轮坐标累积进 `sourceChain / links.children`（去重）。

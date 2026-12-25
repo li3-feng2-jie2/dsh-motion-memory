@@ -15,6 +15,9 @@ import { estimateTokens } from './chunker.mjs'
 import { histEntry, newKeywordObj, sanitizeFile } from './memory-objects.mjs'
 import { pad, ymPath, isEventRel, parseIso } from './time-utils.mjs'
 import { reconstructAt } from './text-utils.mjs'
+import { normArchivePolicy, pickArchiveCandidates } from './strength.mjs'
+import { eventScanMonthsOf } from './core.mjs'
+import { buildTurnIndex, formatTurnDigest } from './turn-digest.mjs'
 
 export function createTrack(core, deps) {
   const {
@@ -28,6 +31,7 @@ export function createTrack(core, deps) {
     readStepRange, stepsToText, readTurnUserText,
     restoreWorksSegment, ensureSessionWorkSegment, readAgentActive, writeActive,
     withSourceRef, buildSessionRef, reloadConfigIfChanged, pruneDeadKeywordRefs,
+    readSessionEvents, readSessionTitleFromLog,
   } = deps || {}
 
   // ═════════════════════════════════════════════════════════════════════
@@ -117,7 +121,7 @@ export function createTrack(core, deps) {
     return hits
   }
   // 事件区按月份倒序定向扫描（配合 v5 年月两级目录）：最近 scanMonths 个月优先，命中即停
-  const scanMonths = Math.max(1, Number(cfg().indexScore && cfg().indexScore.scanMonths) || 3)
+  const scanMonths = eventScanMonthsOf(cfg())
   async function scanDailyRecent(target, match, hits) {
     try {
       // 收集 年/月 目录（记忆累积/<YYYY>/<MM>，排除 周期记忆/补充/重要/必要/无模型）
@@ -241,16 +245,232 @@ export function createTrack(core, deps) {
       if (obj.trackMeta.length > 20) obj.trackMeta = obj.trackMeta.slice(-20)
     }
   }
+  // 会话「最后轮次信息」摘句：取总结正文第一条非空行（<=160 字），供活跃 works 段展示/注入
+  function lastTurnBrief(content) {
+    const s = String(content || '').trim()
+    if (!s) return ''
+    const line = s.split(/\r?\n/).find(x => x && x.trim()) || s
+    return line.trim().slice(0, 160)
+  }
+  // 会话标题（DSH 会话日志 session/title）：写入 works 段缓存供首轮注入显示；内存缓存防每轮全扫日志
+  const titleCache = new Map()
+  function sessionTitleOf(sid) {
+    const key = String(sid || '')
+    if (!key) return ''
+    const now = Date.now()
+    const hit = titleCache.get(key)
+    if (hit && now - hit.at < (hit.title ? 600000 : 30000)) return hit.title
+    let title = ''
+    try {
+      if (typeof readSessionTitleFromLog === 'function') title = String(readSessionTitleFromLog(key) || '').trim().slice(0, 60)
+    } catch (e) {}
+    titleCache.set(key, { title, at: now })
+    if (titleCache.size > 300) { for (const k of titleCache.keys()) { if (titleCache.size <= 200) break; titleCache.delete(k) } }
+    return title
+  }
+  // 记忆插件自己的工具名（与主文件 MEMORY_TOOL_NAMES 一致）：本轮用了任意一个 → 说明有工具侧记录，不再用回退线索
+  const MEMORY_TOOL_NAMES = ['memory', 'memory_query', 'memory_add', 'memory_turn_mark', 'memory_compress_commit']
+  // 读取会话记忆文件（记忆累积/YYYY/MM/<sid>.json）的 turns + 压缩记录：
+  // 按时间直拼路径（不遍历月份）：当月 → works 更新月 → 上月；合并多月的 turns/compressions。
+  async function readSessionMem(sid, segUpdatedAt) {
+    const out = { turns: [], compressions: [], compressCount: 0, lastCompressTurn: 0 }
+    const seen = new Set()
+    const tryRead = async (d) => {
+      try {
+        const fp = p(dailyBaseDir(), ymPath(d), sanitizeFile(sid) + '.json')
+        if (seen.has(fp)) return
+        seen.add(fp)
+        const o = await readJson(fp)
+        if (!o || isTombstone(o)) return
+        for (const t of (Array.isArray(o.turns) ? o.turns : [])) {
+          if (t && Number(t.turn)) out.turns.push(t)
+        }
+        for (const c of (Array.isArray(o.compressions) ? o.compressions : [])) {
+          if (c) out.compressions.push(c)
+        }
+        if (Number(o.compressCount) > out.compressCount) out.compressCount = Number(o.compressCount)
+        if (Number(o.lastCompressTurn) > out.lastCompressTurn) out.lastCompressTurn = Number(o.lastCompressTurn)
+      } catch (e) {}
+    }
+    const now = new Date()
+    await tryRead(now)
+    const u = parseIso(segUpdatedAt)
+    if (u) await tryRead(new Date(u))
+    await tryRead(new Date(now.getFullYear(), now.getMonth() - 1, 1))
+    // turns 去重（同 turn 取 at 较新者），按轮次升序；compressions 去重按 n/at
+    const tm = new Map()
+    for (const t of out.turns) {
+      const k = Number(t.turn)
+      const prev = tm.get(k)
+      if (!prev || String(t.at || '') >= String(prev.at || '')) tm.set(k, t)
+    }
+    out.turns = Array.from(tm.values()).sort((a, b) => Number(a.turn) - Number(b.turn))
+    const cm = new Map()
+    for (const c of out.compressions) {
+      const k = String(c.n || '') + '|' + String(c.at || '')
+      if (!cm.has(k)) cm.set(k, c)
+    }
+    out.compressions = Array.from(cm.values()).sort((a, b) => (Number(a.n) || 0) - (Number(b.n) || 0) || String(a.at || '').localeCompare(String(b.at || '')))
+    const lastComp = out.compressions.length ? out.compressions[out.compressions.length - 1] : null
+    if (lastComp) {
+      out.compressCount = Math.max(out.compressCount, Number(lastComp.n) || 0, out.compressions.length)
+      out.lastCompressTurn = Math.max(out.lastCompressTurn, Number(lastComp.turnTo) || 0)
+    }
+    return out
+  }
+  // 会话压缩记录写入会话记忆文件（memory_compress_commit 成功后调用，tool 与 /mmcompact 共用）：
+  // 只留最小定位/提醒信息 { n, at, turnFrom, turnTo }，不存正文（正文靠 sid@turn[:step] 回看）。
+  async function recordSessionCompression(sid, rec, meta) {
+    try {
+      const sidS = String(sid || '')
+      if (!sidS) return { ok: false, text: '无会话 id' }
+      const turnTo = Number(rec && rec.turnTo) || Number(meta && meta.turn) || 0
+      const item = {
+        n: Number(rec && rec.n) || 0,
+        at: (rec && rec.at) || nowIso(),
+        turnFrom: Number(rec && rec.turnFrom) || 0,
+        turnTo,
+      }
+      const aggPath = p(dailyBaseDir(), ymPath(new Date()), sanitizeFile(sidS) + '.json')
+      let agg = await readJson(aggPath)
+      if (agg && isTombstone(agg)) agg = null
+      if (!agg) {
+        // 尚无会话记忆文件（未开跟踪/从未总结）：建最小聚合文件；turns 为空，hasTrackSummary 仍判未总结
+        const obj = {
+          schemaVersion: 1, id: uid(), kind: 'event', location: 'daily',
+          title: '对话跟踪总结：会话 ' + sidS,
+          reason: '会话压缩记录（尚无轮次总结）',
+          content: '', turns: [],
+          compressions: [item], compressCount: item.n, lastCompressTurn: turnTo,
+          links: { parents: [], children: [] },
+          sessionRef: buildSessionRef(sidS, turnTo),
+          createdAt: nowIso(), updatedAt: nowIso(), lastAccessedAt: nowIso(),
+          createdBy: { agent: 'memory_compress_commit', session: sidS, turn: turnTo },
+          lastModifiedBy: { agent: 'memory_compress_commit', session: sidS, turn: turnTo },
+          originalId: null,
+          history: [histEntry('create', { agent: 'memory_compress_commit', session: sidS, turn: turnTo, note: '会话压缩记录 #' + item.n + '：轮次 ' + item.turnFrom + '-' + item.turnTo })],
+          sourceChain: [sidS + '@' + turnTo],
+        }
+        await writeJson(aggPath, obj)
+        return { ok: true, path: aggPath }
+      }
+      const apply = (o) => {
+        o.compressions = Array.isArray(o.compressions) ? o.compressions : []
+        o.compressions.push(item)
+        if (o.compressions.length > 50) o.compressions = o.compressions.slice(-50)
+        o.compressCount = Math.max(Number(o.compressCount) || 0, item.n, o.compressions.length)
+        o.lastCompressTurn = Math.max(Number(o.lastCompressTurn) || 0, turnTo)
+        o.history = Array.isArray(o.history) ? o.history : []
+        o.history.push(histEntry('update', { agent: 'memory_compress_commit', session: sidS, turn: turnTo, note: '会话压缩 #' + item.n + '：轮次 ' + item.turnFrom + '-' + item.turnTo }))
+        o.updatedAt = nowIso()
+        o.lastModifiedBy = { agent: 'memory_compress_commit', session: sidS, turn: turnTo }
+      }
+      apply(agg)
+      const ver = (typeof agg.version === 'number') ? agg.version : 0
+      const cas = await writeJsonCAS(aggPath, agg, ver)
+      if (cas && cas.conflict) {
+        const latest = await readJson(aggPath)
+        if (latest && !isTombstone(latest)) {
+          apply(latest)
+          await writeJsonCAS(aggPath, latest, (typeof latest.version === 'number') ? latest.version : 0)
+        } else {
+          await writeJson(aggPath, agg)
+        }
+      } else if (!(cas && cas.ok)) {
+        await writeJson(aggPath, agg)
+      }
+      return { ok: true, path: aggPath }
+    } catch (e) {
+      console.error('[motion-memory] 压缩记录写入失败: ' + (e && e.message))
+      return { ok: false, text: String((e && e.message) || e) }
+    }
+  }
+  // 用轮次查询（turn-digest 的 last 视图：用户要求 + 末步输出）拼一行「最后轮次线索」
+  function turnClueText(index, turn) {
+    try {
+      const lines = formatTurnDigest(index, [turn], 'last', { capUser: 80, capStep: 120 })
+      const parts = lines.map(x => String(x || '')
+        .replace(/^轮次\s*\d+(\s*\[[^\]]*\])?\s*[｜|]\s*/, '')
+        .replace(/^\s*末步\s*\d*\s*[：:]\s*/, '末步：')
+        .replace(/\s+/g, ' ').trim()).filter(Boolean)
+      return parts.join('；').slice(0, 200)
+    } catch (e) { return '' }
+  }
+  // 线索填充（turn/end 调用）：本轮没有任何记忆插件工具使用 → 从会话记忆文件生成一行线索写入 works。
+  // 线索 = 压缩提醒（若有） + 最后轮次总结首句；无总结时依次降级：关键词溯源 → 轮次查询（单轮）。
+  // 若该会话本轮已有线索（例如模型总结已写入，文本含 sid@turn）则不覆盖。
+  async function fillTurnClue(sid, turn, meta) {
+    const ownerKey = (meta && meta.ownerKey) || (meta && meta.agent) || sid
+    let cur = null
+    try {
+      const act = await readAgentActive(ownerKey)
+      cur = (Array.isArray(act.obj && act.obj.works) ? act.obj.works : []).find(w => w && w.sid === sid) || null
+    } catch (e) {}
+    if (cur && String(cur.text || '').indexOf(sid + '@' + turn) >= 0) return { ok: false, text: '本轮已有线索' }
+    // 本轮用过记忆插件工具（由 session/event 的 tool/call 实时跟踪）→ 跳过回退，避免覆盖工具侧记录
+    try {
+      if (state.turnMemTool && state.turnMemTool.get(sid) === turn) return { ok: false, text: '本轮使用了记忆插件工具，跳过回退' }
+    } catch (e) {}
+    const mem = await readSessionMem(sid, cur && cur.updatedAt)
+    const lastComp = mem.compressions.length ? mem.compressions[mem.compressions.length - 1] : null
+    const compCount = Math.max(Number(mem.compressCount) || 0, lastComp ? (Number(lastComp.n) || 0) : 0, mem.compressions.length)
+    const lastCompTurn = Math.max(Number(mem.lastCompressTurn) || 0, lastComp ? (Number(lastComp.turnTo) || 0) : 0)
+    const notice = compCount > 0 ? ('压缩' + compCount + '次' + (lastCompTurn ? '(至#' + lastCompTurn + ')' : '')) : ''
+    // ① 最后轮次总结（turns[] 最新一条）首句
+    let lastT = null
+    for (const t of mem.turns) if (!lastT || Number(t.turn) > Number(lastT.turn)) lastT = t
+    let brief = ''
+    let srcTurn = turn
+    if (lastT && String(lastT.content || '').trim()) {
+      brief = lastTurnBrief(lastT.content)
+      srcTurn = Number(lastT.turn) || turn
+    }
+    // ② 关键词溯源条件：本会话发起的关键词标题（sourceChain / links.children 含 sid@），不读会话日志
+    if (!brief) {
+      const titles = []
+      try {
+        for (const f of await listFiles(importantDir(), false)) {
+          const o = await readJson(f.path)
+          if (!o || isTombstone(o) || o.kind !== 'keyword' || !o.title) continue
+          const refs = []
+          if (Array.isArray(o.sourceChain)) for (const s of o.sourceChain) refs.push(String(s))
+          if (o.links && Array.isArray(o.links.children)) for (const l of o.links.children) if (l && l.kind === 'turn' && l.ref) refs.push(String(l.ref))
+          if (refs.some(r => r === sid || r.indexOf(sid + '@') === 0)) titles.push(String(o.title))
+        }
+      } catch (e) {}
+      if (titles.length) { brief = '主题：' + titles.slice(-5).join('、'); srcTurn = turn }
+    }
+    // ③ 兜底：轮次查询 last 视图（仅无总结/无关键词时读会话日志）
+    if (!brief && typeof readSessionEvents === 'function') {
+      try {
+        const events = await readSessionEvents(sid)
+        if (events && events.length) {
+          const index = buildTurnIndex(events)
+          const rec = index.turns.get(turn)
+          if (rec) {
+            if (((rec.calls || []).some(c => c && MEMORY_TOOL_NAMES.indexOf(String(c.name)) >= 0))) return { ok: false, text: '本轮使用了记忆插件工具，跳过回退' }
+            brief = turnClueText(index, turn)
+            srcTurn = turn
+          }
+        }
+      } catch (e) {}
+    }
+    if (!brief && notice && lastCompTurn) srcTurn = lastCompTurn
+    const clueText = notice && brief ? (notice + ' · ' + brief) : (notice || brief)
+    if (!clueText) return { ok: false, text: '无线索文本' }
+    await writeActive(sid, turn, {
+      ownerKey,
+      lastAction: 'turn_clue',
+      recordDiff: true,
+      summarize: false,
+      record: { key: 'session:' + sid, title: sessionTitleOf(sid), text: withSourceRef(clueText, sid, srcTurn), refs: [] },
+    })
+    return { ok: true, text: clueText }
+  }
+
   // 对话跟踪任务主体（排队执行）
   async function runTurnSummaryTask(sid, turn, meta, gap) {
     const tc = trackCfg()
-    // 程序保证本会话工作段存在：优先尝试复原（周期下沉后旧会话复活）→ 复原失败才建空白段
-    const ownerKey0 = (meta && meta.ownerKey) || (meta && meta.agent) || sid
-    try {
-      const rst = await restoreWorksSegment(ownerKey0, sid, meta)
-      if (rst && rst.ok) console.log('[motion-memory] 会话工作复原：' + String(sid).slice(-8) + ' ← ' + rst.path)
-      else if (!(rst && rst.ok)) await ensureSessionWorkSegment(ownerKey0, sid, meta)
-    } catch (e1) { await ensureSessionWorkSegment(ownerKey0, sid, meta).catch(() => {}) }
     // 读本轮步骤
     const steps = await readStepRange(sid, turn, 1, undefined)
     if (!steps.length) return { ok: false, text: '轮次 ' + turn + ' 无步骤内容' }
@@ -290,58 +510,6 @@ export function createTrack(core, deps) {
       items = [{ id: sid + '@' + turn, text: eco.userText }]
     }
     if (!items.length) return { ok: false, text: '无内容可总结' }
-    // B-2：注入本会话现有工作信息（works 里 sid 匹配的段落）+ 会话跟踪状态，
-    // 供模型判断 op（append/merge/replace/prepend）。程序已保证段存在（空白段=新会话首次总结）
-    try {
-      const ownerKey2 = (meta && meta.ownerKey) || (meta && meta.agent) || sid
-      const act2 = await readAgentActive(ownerKey2)
-      const works2 = Array.isArray(act2.obj && act2.obj.works) ? act2.obj.works : []
-      const cur = works2.find(w => w && w.sid === sid)
-      // 会话是否被跟踪：聚合文件存在且 trackMeta 有记录 → 已被对话跟踪；否则模型需承担部分跟踪职责
-      let trackedStatus = '未被跟踪'
-      try {
-        const aggPathT = p(dailyBaseDir(), ymPath(new Date()), sanitizeFile(sid) + '.json')
-        const aggT = await readJson(aggPathT)
-        if (aggT && !isTombstone(aggT) && aggT.kind === 'event' && Array.isArray(aggT.trackMeta) && aggT.trackMeta.length) trackedStatus = '已被跟踪（跟踪基准见聚合文件 trackMeta）'
-      } catch (e6) {}
-      if (cur && cur.text && String(cur.text).trim()) {
-        // 软限制（总结摘要字数 summaryCharsK k token）：正文（剥掉 md 超链接）超预算 → 保留链接 + 关键句 + 注明"完整内容见链接"；
-        // 不硬截断（允许略超），输出上限由 outputTokens 兜底
-        let workText = String(cur.text)
-        const charsK2 = Math.max(1, Number(cfg().summaryCharsK) || 2)
-        const linkRe2 = /\[[^\]]*\]\([^)]*\)/g
-        const bodyTokens = estimateTokens(workText.replace(linkRe2, ''), adminCfg().langTokens)
-        let injectNote = ''
-        if (bodyTokens > charsK2 * 1000) {
-          const links2 = (workText.match(linkRe2) || []).join(' ')
-          const body2 = workText.replace(linkRe2, '').trim()
-          const keySent = body2.slice(0, 400)
-          workText = [links2 ? '【指向】' + links2 : '', keySent ? '【关键句】' + keySent : '', '（完整内容见上述链接指向的原文 会话@轮次，当前仅注入前 ' + charsK2 + 'k token）'].filter(Boolean).join('\n')
-          injectNote = '（注入已按总结摘要字数 ' + charsK2 + 'k token 截取，完整内容见链接指向的原文）'
-        }
-        items.unshift({ id: sid + '@' + turn + ':curwork', text: '【本会话现有工作信息】\n' + workText + '\n\n【会话跟踪状态】' + trackedStatus + '。请参考上述"现有工作信息"判断本轮进展的 op（更新/合并/覆盖/新增）。字数限制：' + charsK2 + 'k token（md 超链接不计入）；你的输出不得超过输出上限（' + (Number(adminCfg().outputTokens) || 4000) + ' token）。保持内容精简。' + injectNote })
-      } else if (cur) {
-        // 程序已建空白段（新会话首次有效总结）：提示填充本会话工作段落（段已存在，无需 prepend 新建）
-        items.unshift({ id: sid + '@' + turn + ':newwork', text: '【本会话现有工作信息】当前为空（本会话首次总结，程序已为本会话创建空白工作段）。\n【会话跟踪状态】' + trackedStatus + '。\n请按工作事情和进度总结本轮内容，写入本会话的工作段落（op 用 append 更新已有空白段即可），带 轮次/轮次+步 指向对应信息。字数限制：' + (Math.max(1, Number(cfg().summaryCharsK) || 2)) + 'k token（md 超链接不计入）；你的输出不得超过输出上限（' + (Number(adminCfg().outputTokens) || 4000) + ' token）。保持内容精简。总结结构建议：做什么/进展/结论或待办；若本轮工作与当前活跃关键词或已有重要记忆主题相关，请在段落末尾注明"关联关键词：xxx"（用于关键词维护，勿编造）。' })
-      } else {
-        // 兜底：程序未建段（异常路径）→ 提示创建
-        items.unshift({ id: sid + '@' + turn + ':newwork', text: '【本会话现有工作信息】无 —— 本次为全新会话/新窗口，当前活跃中还没有本会话的"会话工作"段落。请用 op="prepend" 创建本会话的工作段落（插到最前，旧的往后顶），并保持内容精简。\n【会话跟踪状态】' + trackedStatus })
-      }
-    } catch (e4) {}
-    // 空白段 + 无模型整理区有该会话内容 → 读取无模型内容作为推断素材（填充空白段后移除无模型文件）
-    try {
-      const act3 = await readAgentActive((meta && meta.ownerKey) || (meta && meta.agent) || sid)
-      const works3 = Array.isArray(act3.obj && act3.obj.works) ? act3.obj.works : []
-      const cur3 = works3.find(w => w && w.sid === sid)
-      const isBlank = !(cur3 && cur3.text && String(cur3.text).trim())
-      if (isBlank) {
-        const nmPath3 = p(noModelDir(), sanitizeFile(sid) + '.json')
-        const nm3 = await readJson(nmPath3)
-        if (nm3 && !isTombstone(nm3) && nm3.kind === 'no-model' && nm3.content) {
-          items.unshift({ id: sid + '@' + turn + ':nomodel', text: '【本会话无模型整理记忆】\n' + String(nm3.content).slice(0, 3000) + '\n\n请基于以上未整理内容推断本会话的工作信息（这些是此前模型不可用时按轮次累积的用户消息引用），总结后写入本会话工作段（op 用 append 更新空白段），并保持内容精简。' })
-        }
-      }
-    } catch (e7) {}
     // 双模式：重新总结时注入活跃记忆作为"态度"上下文（mode=current/at-time；at-time 回溯到该轮次发生时间）
     const mode = (meta && meta.mode) || ''
     if (mode) {
@@ -446,7 +614,7 @@ export function createTrack(core, deps) {
         const existingTitle = await findImportant(title)
         if (existingTitle) {
           existingTitle.obj.content = (existingTitle.obj.content || '') + '\n' + String(l.content)
-          existingTitle.obj.history.push(histEntry('update', { agent: sid, session: sid, turn, note: '对话跟踪教训增量' }))
+          existingTitle.obj.history.push(histEntry('update', { agent: sid, session: sid, turn, note: '对话跟踪教训增量', updateKind: 'extend', updateKindSource: 'auto', charsDelta: 1 + String(l.content).length }))
           existingTitle.obj.updatedAt = nowIso()
           await writeJson(existingTitle.path, existingTitle.obj)
         } else {
@@ -457,11 +625,8 @@ export function createTrack(core, deps) {
         }
         lessonCount2++
       }
-      // 更新当前活跃文件（记录 diff：对话跟踪产生的事件/教训是活跃变更）
-      // B-2：采用模型输出的 op（白名单校验；无/非法回退 append）
+      // 更新当前活跃文件（记录 diff）：v8 极简——会话工作段只存「最后轮次信息」（该轮总结首句，按 sid 覆盖）
       // at-time 重审：用"当时活跃"总结 → 不触发当前活跃记录/摘要更新（仅更新引用）
-      const parsedOp = (res.final && res.final.parsed && res.final.parsed.op) || ''
-      const opValid = ['prepend', 'append', 'merge', 'replace'].indexOf(String(parsedOp)) >= 0
       const activeBase = {
         ownerKey: (meta && meta.ownerKey) || (meta && meta.agent) || sid,
         lastMemRef: relOf(aggPath), lastAction: 'memory_track', recordDiff: true,
@@ -469,8 +634,9 @@ export function createTrack(core, deps) {
         summarize: false,
         explicitSummary: res.content || '',
         record: {
-          op: opValid ? String(parsedOp) : 'append', key: 'session:' + sid,
-          text: withSourceRef(String(res.content || ''), sid, turn),
+          key: 'session:' + sid,
+          title: sessionTitleOf(sid),
+          text: withSourceRef(lastTurnBrief(res.content), sid, turn),
           refs: [{ kind: 'event', title: '对话跟踪总结：会话 ' + sid, ref: relOf(aggPath) }],
         },
       }
@@ -537,11 +703,7 @@ export function createTrack(core, deps) {
       lessonCount++
     }
     state.trackLastTurn.set(sid, turn)
-    // 更新当前活跃文件（记录 diff：对话跟踪产生的事件/教训是活跃变更）
-    // ownerKey 从 turn/end 解析的 preset 来；摘要用对话跟踪的总结内容（避免重复调模型）
-    // B-2：采用模型输出的 op（白名单校验；新建会话默认 prepend）
-    const parsedOp2 = (res.final && res.final.parsed && res.final.parsed.op) || ''
-    const opValid2 = ['prepend', 'append', 'merge', 'replace'].indexOf(String(parsedOp2)) >= 0
+    // 更新当前活跃文件（记录 diff）：v8 极简——会话工作段只存「最后轮次信息」（该轮总结首句，按 sid 覆盖）
     const activeBase2 = {
       ownerKey: (meta && meta.ownerKey) || (meta && meta.agent) || sid,
       lastMemRef: relOf(path), lastAction: 'memory_track', recordDiff: true,
@@ -549,8 +711,9 @@ export function createTrack(core, deps) {
       summarize: false,
       explicitSummary: res.content || '',
       record: {
-        op: opValid2 ? String(parsedOp2) : 'prepend', key: 'session:' + sid,
-        text: withSourceRef(String(res.content || '').split('\n')[0].slice(0, 80), sid, turn),
+        key: 'session:' + sid,
+        text: withSourceRef(lastTurnBrief(res.content), sid, turn),
+        title: sessionTitleOf(sid),
         refs: [{ kind: 'event', title: '对话跟踪总结：会话 ' + sid, ref: relOf(path) }],
       },
     }
@@ -713,29 +876,58 @@ export function createTrack(core, deps) {
       return { ok: false, text: '无模型记录失败：' + ((e && e.message) || e) }
     }
   }
-  // 懒归档：无模型记忆（超 archiveDays）→ 无模型记忆整理/归档/年/月/；重要记忆 → 补充/（补充=重要+活跃归档）
+  // 懒归档（v7 强度策略）：
+  //  ① 无模型记忆：超 archivePolicy.idleDays 仍按日期归档（补写 history）
+  //  ② 重要关键词池：容量 + 闲置双门槛——池内条数超过 maxItems 时才淘汰；
+  //     候选按保持率 R 升序 + 更旧优先，只淘汰 R < keepRatio 且 闲置 >= idleDays 的，单次 ≤ batchMax
+  //     pinned / protected 跳过；移入补充区并写 location + history
   async function lazyArchive() {
     try {
-      const cutoff = Date.now() - Math.max(1, Number(cfg().archiveDays) || 30) * 86400000
+      const ap = normArchivePolicy(cfg().archivePolicy)
+      const now = Date.now()
+      const cutoff = now - Math.max(1, ap.idleDays) * 86400000
+      // ① 无模型记忆
       for (const f of await listFiles(noModelDir(), false)) {
         const o = await readJson(f.path)
         if (!o || isTombstone(o)) continue
         const last = lastOpTime(o)
         if (last > cutoff) continue
-        const d = new Date(last || parseIso(o.createdAt) || Date.now())
+        const d = new Date(last || parseIso(o.createdAt) || now)
         const dir = p(noModelDir(), '归档', String(d.getFullYear()), pad(d.getMonth() + 1))
         const moved = await uniquePath(dir, f.name)
+        o.history = Array.isArray(o.history) ? o.history : []
+        o.history.push(histEntry('move', { agent: 'memory-admin', note: '无模型记忆超期归档（archivePolicy.idleDays=' + ap.idleDays + '）', fromPath: relOf(f.path), toPath: relOf(moved), keep: false }))
+        o.updatedAt = nowIso()
         await writeJson(moved, o)
         await tombstone(f.path, moved)
       }
-      for (const f of await listFiles(importantDir(), false)) {
-        const o = await readJson(f.path)
-        if (!o || isTombstone(o)) continue
-        const last = lastOpTime(o)
-        if (last > cutoff) continue
-        const moved = await uniquePath(archiveBaseDir(), f.name)
-        await writeJson(moved, o)
-        await tombstone(f.path, moved)
+      // ② 重要关键词池：容量 + 闲置双门槛 + 强度升序淘汰（筛选逻辑在 strength.pickArchiveCandidates）
+      if (ap.enabled) {
+        const entries = []
+        for (const f of await listFiles(importantDir(), false)) {
+          const o = await readJson(f.path)
+          if (!o || isTombstone(o)) continue
+          entries.push({ path: f.path, name: f.name, obj: o })
+        }
+        const picked = pickArchiveCandidates(entries, cfg().decay, ap, now)
+        let movedN = 0
+        for (const pk of picked) {
+          const it = pk.entry
+          const dst = await uniquePath(archiveBaseDir(), it.name)
+          const o = it.obj
+          o.location = 'archive'
+          o.history = Array.isArray(o.history) ? o.history : []
+          o.history.push(histEntry('move', {
+            agent: 'memory-admin',
+            note: '强度衰减归档：S=' + pk.st.S + 'd R=' + pk.st.R + ' 闲置' + Math.round(pk.st.idleDays) + '天（池 ' + entries.length + '>' + ap.maxItems + '）',
+            fromPath: relOf(it.path), toPath: relOf(dst), keep: false,
+          }))
+          o.updatedAt = nowIso()
+          await writeJson(dst, o)
+          await tombstone(it.path, dst)
+          movedN++
+        }
+        if (movedN) console.log('[motion-memory] 强度衰减归档：' + movedN + ' 条（池 ' + entries.length + ' 条，上限 ' + ap.maxItems + '）')
       }
       // 归档后的同步：把已随归档失活的关键词指针从各智能体活跃文件移除
       if (typeof pruneDeadKeywordRefs === 'function') await pruneDeadKeywordRefs('自动归档同步')
@@ -743,7 +935,20 @@ export function createTrack(core, deps) {
   }
   // 注册 turn/end 触发（后台执行不阻塞）
   ctx.on('session/event', async (session, event) => {
-    if (!session || !event || event.type !== 'turn/end') return
+    if (!session || !event) return
+    if (event.type === 'tool/call') {
+      // 实时记录本轮是否调用过记忆插件工具（turn/end 回退线索判断用，避免为判定再读整场会话日志）
+      try {
+        const nm = String((event.data && event.data.name) || '')
+        if (MEMORY_TOOL_NAMES.indexOf(nm) >= 0) {
+          const sidT = session.id
+          const tt = Number(event.data && event.data.turn) || (state.currentTurn && state.currentTurn.get(sidT)) || 0
+          if (sidT && tt) { state.turnMemTool = state.turnMemTool || new Map(); state.turnMemTool.set(sidT, tt) }
+        }
+      } catch (e) {}
+      return
+    }
+    if (event.type !== 'turn/end') return
     const sid = session.id
     const d2 = (event && event.data) || {}
     const turn = d2.turn || 0
@@ -757,6 +962,8 @@ export function createTrack(core, deps) {
     // 子会话/无智能体归属：不做记忆记录——即使触发对话跟踪总结也不运行（memory_query 等查询功能不受影响）
     if (!ownerKey) return
     const meta = { agent: ownerKey || sid, session: sid, turn, ownerKey: ownerKey || sid }
+    // 无记忆插件工具使用时的回退线索：直接用轮次查询信息（用户要求 + 末步输出）填充最后轮次信息
+    fillTurnClue(sid, turn, meta).catch(e => console.error('[motion-memory] 轮次线索回退失败: ' + (e && e.message)))
     // 方案B：turn/end 前热重载配置（确保 interval 等最新）
     reloadConfigIfChanged().then(() => {
       runTurnSummary(sid, turn, meta).then(r => {
@@ -778,6 +985,6 @@ export function createTrack(core, deps) {
 
   return {
     trackCfg, hasTrackSummary, runTurnSummary, runTurnSummaryTask, applyEconomize,
-    appendTurnToAggregate, mergeScatteredTurnEvents, lazyArchive, memCmdTrackRun,
+    appendTurnToAggregate, mergeScatteredTurnEvents, lazyArchive, memCmdTrackRun, fillTurnClue, recordSessionCompression,
   }
 }

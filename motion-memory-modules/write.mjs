@@ -10,8 +10,9 @@
  */
 
 import { diffContent, deltaOverlap, deltaSummary, reconstructAt, opLabel } from './text-utils.mjs'
-import { histEntry, newKeywordObj, sanitizeFile, eventFileName } from './memory-objects.mjs'
+import { histEntry, newKeywordObj, sanitizeFile, eventFileName, turnRefOfMeta } from './memory-objects.mjs'
 import { ymPath, stamp } from './time-utils.mjs'
+import { classifyUpdate, UPDATE_KINDS } from './strength.mjs'
 
 export function createWrite(core, deps) {
   const {
@@ -164,14 +165,30 @@ export function createWrite(core, deps) {
           await tombstone(best.path, found.path)
         }
       }
+      // v7：updateKind —— 模型显式 updateType 优先；否则按前后内容自动判定
+      const explicitKind = String(args.updateType || '').trim()
+      const updateKind = UPDATE_KINDS.includes(explicitKind)
+        ? explicitKind
+        : classifyUpdate({ oldContent, newContent: obj.content || '', append: !!args.append, mergeVariant: !!mergedVariant })
+      const updateKindSource = UPDATE_KINDS.includes(explicitKind) ? 'model' : 'auto'
+      const charsDelta = String(obj.content || '').length - oldContent.length
       const candidates = (obj.history || [])
         .map((h, i) => ({ h, i }))
         .filter(x => x.h.keep && x.h.delta && x.h.delta.length && deltaOverlap(x.h.delta, delta))
         .slice(-10)
       obj.history = obj.history || []
-      obj.history.push(histEntry('update', { ...meta, note: args.reason || '', delta }))
+      obj.history.push(histEntry('update', { ...meta, note: args.reason || '', delta, updateKind, updateKindSource, charsDelta }))
       obj.updatedAt = nowIso()
-      obj.lastModifiedBy = { agent: meta.agent, session: meta.session, turn: meta.turn }
+      obj.lastModifiedBy = { agent: meta.agent, session: meta.session, turn: meta.turn, step: meta.step }
+      // v13：关键词更新时自动累积本轮 会话@轮次[:步] 指向（sourceChain + links.children），让关键词持续指向相关会话
+      const updTurnRef = turnRefOfMeta(meta)
+      if (updTurnRef) {
+        obj.sourceChain = Array.isArray(obj.sourceChain) ? obj.sourceChain : []
+        if (obj.sourceChain.indexOf(updTurnRef) < 0) obj.sourceChain.push(updTurnRef)
+        obj.links = obj.links || { parents: [], children: [] }
+        obj.links.children = Array.isArray(obj.links.children) ? obj.links.children : []
+        if (!obj.links.children.some(c => c && c.kind === 'turn' && c.ref === updTurnRef)) obj.links.children.push({ kind: 'turn', ref: updTurnRef, location: 'session' })
+      }
       await writeJson(found.path, obj)
       const forgets = []
       if (Array.isArray(args.forgetIndexes) && args.forgetIndexes.length) {
@@ -252,8 +269,7 @@ export function createWrite(core, deps) {
       const found = await findKeyword(title, scopeOwner(meta))
       if (!found) return { ok: false, text: '未找到记忆：' + title + '（可在补充区：先确认标题；或先用 restore 捡回）' }
       const us = cfg().activeUsageScore || {}
-      const sc = Math.max(1, Number(us.score) || 1)
-      const boost = Math.max(1, Number(us.boost) || 2)
+      const scoringOn = us.enabled === true   // v7：开关真正生效（关 = 只挂载不计分；强度提升由 history 事件重放）
       const promote = !!args.promote
       if (promote) {
         if (found.zone !== 'archive') return { ok: true, text: title + ' 已在重要区，无需晋升', data: { zone: found.zone } }
@@ -262,30 +278,24 @@ export function createWrite(core, deps) {
         const o = found.obj
         o.location = 'important'
         o.history = o.history || []
-        o.history.push(histEntry('restore', { ...meta, note: '模型判断移动回重要' + (args.reason ? '：' + args.reason : '') }))
+        o.history.push(histEntry('restore', { ...meta, note: '模型判断移动回重要' + (args.reason ? '：' + args.reason : '') }))  // strengthOf 按 restore 事件计提升
         o.updatedAt = nowIso()
         await writeJson(dst, o)
         await tombstone(found.path, dst)
         await touchActive(meta, relOf(dst), 'memory_promote', undefined, [{ title, kind: 'important', ref: relOf(dst) }])
-        const n = Math.max(1, Math.round(sc * boost))
-        const times = []
-        for (let i = 0; i < n; i++) times.push(nowIso())
-        o.history.push(histEntry('query', { ...meta, note: '晋升计分 +' + n, times }))
-        await writeJson(dst, o)
-        return { ok: true, text: '已移动回重要并挂载当前活跃：' + title + '（得分 +' + n + '）', data: { zone: 'important' } }
+        return { ok: true, text: '已移动回重要并挂载当前活跃：' + title + (scoringOn ? '（按 restore 提升强度）' : '（计分关闭）'), data: { zone: 'important' } }
       }
       // 挂回当前活跃（记忆保持在原区，标题加入活跃 keywords 指针）
       found.obj.history = found.obj.history || []
-      found.obj.history.push(histEntry('update', { ...meta, note: '挂回当前活跃' + (args.reason ? '：' + args.reason : '') }))
+      if (scoringOn) {
+        found.obj.history.push(histEntry('reattach', { ...meta, note: '挂回当前活跃（计分）' + (args.reason ? '：' + args.reason : '') }))
+      } else {
+        found.obj.history.push(histEntry('update', { ...meta, updateKind: 'link', updateKindSource: 'auto', note: '挂回当前活跃（仅挂载，不计分）' + (args.reason ? '：' + args.reason : '') }))
+      }
       found.obj.updatedAt = nowIso()
       await writeJson(found.path, found.obj)
       await touchActive(meta, relOf(found.path), 'memory_reattach', undefined, [{ title, kind: found.zone === 'archive' ? 'archive' : 'important', ref: relOf(found.path) }])
-      const n = Math.max(1, Math.round(sc))
-      const times = []
-      for (let i = 0; i < n; i++) times.push(nowIso())
-      found.obj.history.push(histEntry('query', { ...meta, note: '挂回计分 +' + n, times }))
-      await writeJson(found.path, found.obj)
-      return { ok: true, text: '已挂回当前活跃：' + title + '（得分 +' + n + '）', data: { zone: found.zone } }
+      return { ok: true, text: '已挂回当前活跃：' + title + (scoringOn ? '' : '（计分关闭）'), data: { zone: found.zone } }
     }
     // ── keyword（默认）：同名返回已有，否则创建 ──
     const title = String(args.title || '').trim()

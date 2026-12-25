@@ -11,6 +11,7 @@
 
 import { diffContent } from './text-utils.mjs'
 import { histEntry } from './memory-objects.mjs'
+import { strengthOf, normDecay } from './strength.mjs'
 
 export function createSemantic(core, deps) {
   const {
@@ -21,7 +22,7 @@ export function createSemantic(core, deps) {
   } = core
   const {
     adminLlm, parseAdminJson, resolveModelConfig, scheduleWork,
-    queryDayCount, expandLinks, readTurnUserTextRetry,
+    queryTimesCount, expandLinks, readTurnUserTextRetry,
   } = deps || {}
 
   // ═════════════════════════════════════════════════════════════════════
@@ -72,35 +73,22 @@ export function createSemantic(core, deps) {
         if (!hits.some(h => h.title === t)) hits.push({ title: t, zone: 'no-model', ref: relOf(f.path) })
       }
     }
-    // 结合关键词分数排序（与关键词页一致：create×3 + query×times + update×2 + forget/restore×1），
-    // 同级按标题字典序——高频使用/常更新的记忆排在前面；
-    // v5：query 按 times 数组计次（同 agent+会话 防重合并），并加时间衰减（decayDays 天线性降到 floor，公式同活跃索引）
-    const scored = []
-    const scDecay = Math.max(1, Number(cfg().decayDays) || 30)
-    const floor = Math.max(0.1, Number(cfg().indexScore && cfg().indexScore.floor) || 0.2)
+    // v7：统一走强度模型——重放 history 得稳定度 S 与保持率 R（0..1，越大越新/越强）
+    // 缺对象的条目（archive 标题命中）给 0；同分按标题字典序
+    const dCfg = normDecay(cfg().decay)
     const nowMs = Date.now()
+    const scored = []
     for (const h of hits) {
-      let score = 0
-      let lastAt = 0
+      let obj = null
       if (h.zone === 'important') {
         const f = await findImportant(h.title)
-        if (f && Array.isArray(f.obj.history)) {
-          for (const hh of f.obj.history) {
-            const op = hh && hh.op
-            if (op === 'create') score += 3
-            else if (op === 'query') score += queryDayCount(hh)
-            else if (op === 'update') score += 2
-            else if (op === 'forget' || op === 'restore') score += 1
-          }
-        }
-        // 时间衰减基准：最近访问时间优先，其次最后操作时间
-        lastAt = parseIso(f && f.obj && f.obj.lastAccessedAt) || ((f && f.obj) ? lastOpTime(f.obj) : 0) || 0
+        obj = (f && f.obj) || null
+      } else if (h.ref) {
+        const o = await readJson(p(root(), h.ref))
+        if (o && !isTombstone(o)) obj = o
       }
-      if (lastAt) {
-        const ageDays = Math.max(0, (nowMs - lastAt) / 86400000)
-        score = score * Math.max(floor, 1 - ageDays / scDecay)
-      }
-      scored.push(Object.assign({}, h, { score }))
+      const st = obj ? strengthOf(obj, dCfg, nowMs) : null
+      scored.push(Object.assign({}, h, { score: st ? st.R : 0, S: st ? st.S : 0 }))
     }
     scored.sort((a, b) => (b.score - a.score) || String(a.title).localeCompare(String(b.title)))
     return scored
@@ -230,7 +218,7 @@ export function createSemantic(core, deps) {
       obj.links.children = lists.filter(l => !(l.kind === 'keyword' && l.title === removeRef.title))
       if (obj.links.children.length !== before) {
         obj.history = obj.history || []
-        obj.history.push(histEntry('update', { ...meta, note: '引用移除：' + removeRef.title, linkDelta: { op: 'remove', link: { kind: 'keyword', title: removeRef.title } } }))
+        obj.history.push(histEntry('update', { ...meta, updateKind: 'link', updateKindSource: 'auto', note: '引用移除：' + removeRef.title, linkDelta: { op: 'remove', link: { kind: 'keyword', title: removeRef.title } } }))
         obj.updatedAt = nowIso()
         await writeJson(found.path, obj)
         lines.push('已机械移除子引用：' + removeRef.title + '（linkDelta 已记录）')
@@ -563,7 +551,7 @@ export function createSemantic(core, deps) {
       let create = 0, query = 0, update = 0, forget = 0, restore = 0
       for (const h of (e.obj.history || [])) {
         if (h.op === 'create') create++
-        else if (h.op === 'query') query += queryDayCount(h)
+        else if (h.op === 'query') query += queryTimesCount(h)
         else if (h.op === 'update') update++
         else if (h.op === 'forget-update') forget++
         else if (h.op === 'restore') restore++

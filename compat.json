@@ -1,6 +1,6 @@
 {
-  "updated": "2026-12-15",
-  "current": "0.6.6",
+  "updated": "2026-12-25",
+  "current": "0.7.0",
   "policy": "判定口径（v0.6.0 起）：以**接口自检**为主、版本号为辅。插件启动/查询状态时会探测自己依赖的接口（tools.register、tools.schemas 或 tools.getAll、ctx.effect、session 事件读取、compaction 引擎、workspaceChanges）——必需项全在位即判「接口自检通过（可运行）」，不再要求版本号精确命中 stable，也不要求跟着升到最新。iface=接口世代（接口面的代际）：同世代的不同子版本只作提示，不阻挡使用与更新。stable=曾经逐条复核过的组合（仅作回退参考）；maybe=同子版本族内的其他版本。只有自检缺必需项、或 iface 世代不同时，才判为不可用并给出缺失清单。",
   "iface": {
     "0.1.7-rc.2": "dsh4",
@@ -21,6 +21,13 @@
     "0.3.0": "dsh5"
   },
   "entries": [
+    {
+      "plugin": "0.7.0",
+      "stable": ["0.3.0-rc.2"],
+      "maybe": ["0.3.0", "0.3.0-rc.1", "0.2.2", "0.2.2-rc.5", "0.2.1", "0.2.1-rc.5", "0.2.0"],
+      "iface": "dsh5",
+      "note": "跨会话记忆重整（初版 / 实验性）+ 设置页清理与描述调整。① 周期总结线索模式（实验性）：只收集确定性线索（各会话末轮线索、关键词周期窗口溯源 会话@轮次:步、事件/无模型/补充区条目），按新→旧排序、按 100k tokens 分批，完成一批再下一批；auto 模式下总结模型窗口 ≥1M 才走线索批（否则走旧会话原文素材，可选 clue/legacy）；周期文件尾由插件确定性追加【详情记录（会话）】【关键词溯源】，memory_query open=周期标题 可只读打开，再用 openTurn 查回原会话；新增 memory_organize 申请整理（自动允许/授权模型免审批，其余弹用户审批）、关键词 update 自动累积 会话@轮次:步 指向。② 跨会话记忆：强度改用半衰期模型 decay + archivePolicy 双门槛归档；会话线索简化为每会话最后轮次线索 + 压缩记录；新增 memory_chat（WorkBuddy / 千问办公会话与记忆文档只读，QW 同目录多顶层 session 合并读取）；设置页新增外部平台路径显示/手动覆盖/打开文件夹与「记忆根目录」打开文件夹。③ 功能移除与描述调整：设置页删除失效/过时项（单次分值、晋升加成倍数、摘要注入长度、工具记忆参与总结、归档天数、检索回看天数、修改当前活跃后通知注入，「注入上限」改名「关联展开上限」）；废弃 indexScore（maxRefs/scanMonths 迁到顶层 activeMaxRefs/eventScanMonths，旧配置回退读取）；删除死键 summaryInjectChars/archiveDays 与死函数 maybeArchive；首轮注入模板与工具描述去重、会话线索带标题（标题直读会话日志）、chat 路径配置按字段合并（memory cmd=config patch）。适配 DSH 0.3.0-rc.2（接口面未变）。"
+    },
     {
       "plugin": "0.6.6",
       "stable": ["0.3.0-rc.2"],

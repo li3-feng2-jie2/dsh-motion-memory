@@ -7,6 +7,7 @@
  */
 
 import { diffContent } from './text-utils.mjs'
+import { activeMaxRefsOf } from './core.mjs'
 
 export function createActive(core, deps) {
   const {
@@ -60,12 +61,18 @@ export function createActive(core, deps) {
     act.history.push(entry)
     return entry
   }
-  function queryDayCount(h) {
+  // 查询计次（v7 修正）：按 times 数组的「天」去重计次（同一天重复阅读只计一次）。
+  // 旧实现 queryDayCount 返回的是「距今天数」，却被当查询次数累加 → 越老分越高、当天得 0 分。
+  function queryTimesCount(h) {
     try {
-      const at = h && h.at
-      if (!at) return 0
-      const ms = parseIso(at) || 0
-      return ms ? Math.max(0, Math.floor((Date.now() - ms) / 86400000)) : 0
+      if (!h) return 0
+      const ts = Array.isArray(h.times) && h.times.length ? h.times : (h.at ? [h.at] : [])
+      const days = new Set()
+      for (const t of ts) {
+        const s = String(t || '')
+        if (s) days.add(s.slice(0, 10))
+      }
+      return days.size
     } catch (e) { return 0 }
   }
   async function ensureSessionWorkSegment(ownerKey, sid, meta) {
@@ -118,8 +125,10 @@ export function createActive(core, deps) {
     const { obj: act, path } = await readAgentActive(ownerKey)
     const oldSummary = act.summary || ''
     let summaryChanged = false
-    let refChanged = false
-    let recordChanged = false
+      let refChanged = false
+      let recordChanged = false
+      let lastRecordSid = ''
+      let lastRecordText = ''
     if (extra) {
       if (extra.lastMemRef !== undefined && extra.lastMemRef !== act.lastMemRef) { act.lastMemRef = extra.lastMemRef; refChanged = true }
       if (extra.lastAction !== undefined && extra.lastAction !== act.lastAction) { act.lastAction = extra.lastAction; refChanged = true }
@@ -133,66 +142,40 @@ export function createActive(core, deps) {
       }
     }
     if (extra && extra.record && extra.record.text) {
-      act.records = act.records || []
+      // v8 极简：会话工作段只保留「最后轮次信息」——按 sid 覆盖写入 works，不再做多轮整合
+      act.works = Array.isArray(act.works) ? act.works : []
       const recKey = String(extra.record.key || '').trim()
-      const rec = {
-        text: String(extra.record.text).trim(),
-        refs: Array.isArray(extra.record.refs) ? extra.record.refs : [],
-        at: nowIso(),
-        op: extra.record.op || 'prepend',
-        key: recKey,
-        sid: recKey.indexOf('session:') === 0 ? recKey.slice(8) : String(extra.record.sid || ''),
-      }
-      if (rec.text) {
-        const op = rec.op
-        if (op === 'prepend' || op === 'append' || op === 'merge' || op === 'replace') {
-          let idx = -1
-          if (recKey) idx = act.records.findIndex(r => r && r.key === recKey)
-          if (idx < 0 && rec.sid) idx = act.records.findIndex(r => r && r.sid === rec.sid)
-          if (idx >= 0 && op !== 'prepend') {
-            const oldRec = act.records[idx]
-            const oldSnapshot = { ...oldRec, keptAt: nowIso() }
+      const recSid = recKey.indexOf('session:') === 0 ? recKey.slice(8) : String(extra.record.sid || '')
+      const text = String(extra.record.text).trim()
+      if (text) {
+        const idx = recSid ? act.works.findIndex(w => w && w.sid === recSid) : -1
+        // 标题（方案 A）：优先用新传入；未传时保留旧值，避免事件写入等路径把已缓存标题清空
+        const oldW0 = idx >= 0 ? act.works[idx] : null
+        const recTitle = String(extra.record.title || '').trim().slice(0, 60)
+        const seg = {
+          sid: recSid,
+          title: recTitle || String((oldW0 && oldW0.title) || '').trim(),
+          text,
+          refs: Array.isArray(extra.record.refs) ? extra.record.refs : [],
+          updatedAt: nowIso(),
+        }
+        if (idx >= 0) {
+          const oldW = act.works[idx]
+          if (String(oldW.text || '') !== text) {
             pushMergedHistory(act, histEntry('update', {
               agent: ownerKey || sid, session: sid, turn,
-              note: '活跃记录' + (op === 'replace' ? '覆盖' : op === 'merge' ? '合并' : '追加') + '（旧记录归档）：' + String(oldRec.text || '').slice(0, 60),
+              note: '会话最后轮次信息更新（旧信息归档）：' + String(oldW.text || '').slice(0, 60),
               keep: false,
-              delta: [{ type: 'record', from: oldRec.text, to: rec.text }],
+              delta: diffContent(String(oldW.text || ''), text),
             }))
-            act.records[idx] = Object.assign({}, oldRec, { text: rec.text, refs: (oldRec.refs || []).concat(rec.refs), updatedAt: nowIso() })
-          } else {
-            const mergeIdx = recKey ? act.records.findIndex(r => r && (r.key === recKey || (rec.sid && r.sid === rec.sid))) : -1
-            if (mergeIdx >= 0) {
-              const oldRec = act.records[mergeIdx]
-              act.records[mergeIdx] = Object.assign({}, oldRec, { text: rec.text + '。' + String(oldRec.text || ''), refs: rec.refs.concat(oldRec.refs || []), updatedAt: nowIso(), key: recKey || oldRec.key, sid: rec.sid || oldRec.sid })
-            } else {
-              act.records.unshift(rec)
-            }
           }
+          act.works.splice(idx, 1)
         }
-        if (recKey || rec.sid) {
-          const seen = {}
-          act.records = act.records.filter(r => {
-            const k = r && (r.key || (r.sid ? 'sid:' + r.sid : ''))
-            if (!k) return true
-            if (seen[k]) {
-              const keep = seen[k]
-              keep.text = String(keep.text || '') + '。' + String(r.text || '')
-              // refs 去重追加（对话跟踪同一事件 ref 不再重复累积——此前同一 key 直接 concat 导致重复膨胀）
-              const curRefs = Array.isArray(keep.refs) ? keep.refs : []
-              const refSet = new Set(curRefs.map(x => (x.kind || '') + '|' + (x.ref || x.title || '')))
-              for (const r2 of (r.refs || [])) {
-                const rk = (r2.kind || '') + '|' + (r2.ref || r2.title || '')
-                if (!refSet.has(rk)) { refSet.add(rk); curRefs.push(r2) }
-              }
-              keep.refs = curRefs
-              return false
-            }
-            seen[k] = r
-            return true
-          })
-        }
-        const recMax = Math.max(1, Number(cfg().indexScore && cfg().indexScore.maxRefs) || 50)
-        if (act.records.length > recMax) act.records = act.records.slice(0, recMax)
+        act.works.unshift(seg)
+        lastRecordSid = recSid
+        lastRecordText = text
+        const recMax = activeMaxRefsOf(cfg())
+        if (act.works.length > recMax) act.works = act.works.slice(0, recMax)
         recordChanged = true
       }
     }
@@ -235,9 +218,9 @@ export function createActive(core, deps) {
       // （已移除）独立摘要器 summarizeSessionTurn
     }
     if (!summaryChanged && !refChanged && !recordChanged) return undefined
-    if (recordChanged && act.records && act.records.length) {
-      const topRec = act.records[0]
-      const newS = String(topRec.text || '').slice(0, 120)
+    if (recordChanged && Array.isArray(act.works) && act.works.length) {
+      const hit = lastRecordSid ? act.works.find(w => w && w.sid === lastRecordSid) : null
+      const newS = String(lastRecordText || (hit && hit.text) || '').slice(0, 120)
       if (newS && !summarySimilar(act.summary, newS)) {
         if (oldSummary) {
           pushMergedHistory(act, histEntry('update', {
@@ -252,7 +235,7 @@ export function createActive(core, deps) {
         summaryChanged = true
       }
     }
-    if (recordChanged && Array.isArray(act.records) && act.records.length) {
+    if (recordChanged && Array.isArray(act.works) && act.works.length) {
       const charsK = Math.max(1, Number(cfg().summaryCharsK) || 2)
       const langTable = (Array.isArray(adminCfg && adminCfg().langTokens) && adminCfg().langTokens.length) ? adminCfg().langTokens : [{ kind: 'cn', per: 1.5 }, { kind: 'en', per: 4 }]
       let maxPer = 1.5
@@ -260,9 +243,9 @@ export function createActive(core, deps) {
       const budgetChars = Math.max(500, Math.round(charsK * 1000 * maxPer))
       const linkRe = /\[[^\]]*\]\([^)]*\)/g
       let total = 0
-      for (const r of act.records) total += String(r.text || '').length
-      for (let i = act.records.length - 1; i >= 0 && total > budgetChars; i--) {
-        const r = act.records[i]
+      for (const r of act.works) total += String(r.text || '').length
+      for (let i = act.works.length - 1; i >= 0 && total > budgetChars; i--) {
+        const r = act.works[i]
         const full = String(r.text || '')
         if (!full) { total -= 0; continue }
         if (full.length > 60) {
@@ -311,9 +294,9 @@ export function createActive(core, deps) {
       periods.sort((a, b) => b.localeCompare(a))
       idx.recentPeriods = periods.slice(0, 10)
     } catch (e) { idx.recentPeriods = [] }
-    // refs 总量上限（indexScore.maxRefs 防膨胀）
+    // refs 总量上限（activeMaxRefs 防膨胀）
     try {
-      const maxRefs = Math.max(20, Number((cfg() && cfg().indexScore && cfg().indexScore.maxRefs) || 50))
+      const maxRefs = Math.max(20, activeMaxRefsOf(cfg()))
       idx.refs = idx.refs.slice(0, maxRefs)
     } catch (e) {}
     await writeJson(activeIndexPath(), idx)
@@ -408,7 +391,7 @@ export function createActive(core, deps) {
   return {
     activeIndexPath, activeKeyOf, readTurnUserTextRetry, summarySimilar,
     agentActivePath, agentActiveTitle, readAgentActive, withSourceRef,
-    pushMergedHistory, queryDayCount, ensureSessionWorkSegment,
+    pushMergedHistory, queryTimesCount, ensureSessionWorkSegment,
     archiveWorksSegment, restoreWorksSegment, writeActive, refreshActiveIndex, touchActive, pruneDeadKeywordRefs,
   }
 }

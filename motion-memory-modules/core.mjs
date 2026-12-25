@@ -13,6 +13,77 @@ import { histEntry, sanitizeFile } from './memory-objects.mjs'
 import { reconstructAt } from './text-utils.mjs'
 
 /**
+ * 外部平台路径配置合并（v11）：只改明确给出的子字段，其余平台 / 记忆文档路径原样保留。
+ * 模型工具（memory cmd=config）与设置页（mm-settings config-set）共用，避免 chat 被整对象覆盖。
+ */
+export function mergeChatConfig(cur, patch) {
+  let changed = false
+  const c = (cur && typeof cur === 'object') ? cur : {}
+  const p = (patch && typeof patch === 'object') ? patch : {}
+  for (const sub of ['wb', 'qw']) {
+    if (!p[sub] || typeof p[sub] !== 'object') continue
+    c[sub] = c[sub] || {}
+    for (const k of ['root', 'profile']) {
+      if (p[sub][k] === undefined) continue
+      const v = String(p[sub][k] || '').trim()
+      if (String(c[sub][k] || '') !== v) { c[sub][k] = v; changed = true }
+    }
+  }
+  for (const sub of ['wbMemory', 'qwMemory']) {
+    if (p[sub] && Array.isArray(p[sub].paths)) {
+      const arr = p[sub].paths.map(x => String(x || '').trim()).filter(Boolean)
+      const old = (c[sub] && Array.isArray(c[sub].paths)) ? c[sub].paths : []
+      if (JSON.stringify(arr) !== JSON.stringify(old)) { c[sub].paths = arr; changed = true }
+    }
+  }
+  return { chat: c, changed }
+}
+
+/**
+ * 活跃索引 refs 上限（条）：v12 从废弃的 indexScore.maxRefs 迁到顶层 activeMaxRefs；旧配置仍回退读取。
+ */
+export function activeMaxRefsOf(c) {
+  const cc = c || {}
+  const legacy = cc.indexScore || {}
+  const v = cc.activeMaxRefs !== undefined ? cc.activeMaxRefs : legacy.maxRefs
+  return Math.max(1, Number(v) || 50)
+}
+
+/**
+ * 事件区定向扫描月份窗口：v12 从废弃的 indexScore.scanMonths 迁到顶层 eventScanMonths；旧配置仍回退读取。
+ */
+export function eventScanMonthsOf(c) {
+  const cc = c || {}
+  const legacy = cc.indexScore || {}
+  const v = cc.eventScanMonths !== undefined ? cc.eventScanMonths : legacy.scanMonths
+  return Math.max(1, Number(v) || 3)
+}
+
+/**
+ * 周期总结模式（v13 实验性）：auto=按总结模型窗口自动判定（≥ minWindowTokens 走线索批），clue=强制线索批，legacy=旧会话原文素材。
+ */
+export function periodClueModeOf(c) {
+  const p = (c && c.admin && c.admin.period) || {}
+  const m = String(p.clueMode || 'auto').toLowerCase()
+  return (m === 'clue' || m === 'legacy') ? m : 'auto'
+}
+
+/** 周期总结线索批预算 / 模型窗口门槛（v13）：单批默认 100k tokens，窗口门槛默认 1M。 */
+export function periodClueBudgetOf(c) {
+  const p = (c && c.admin && c.admin.period) || {}
+  const batch = Math.max(2000, Number(p.batchBudgetTokens) || 100000)
+  const minWin = Math.max(1000, Number(p.minWindowTokens) || 1000000)
+  return { batchBudgetTokens: batch, minWindowTokens: minWin }
+}
+
+/** 发起整理自动允许（v13）：设置开启后 memory_organize / 会话内 period_run 不再弹用户确认。 */
+export function organizeAutoApproveOf(c) {
+  const p = (c && c.admin && c.admin.period) || {}
+  return p.autoApprove === true || p.autoApprove === 'true'
+}
+
+
+/**
  * 配置键白名单：全项目唯一来源。
  *
  * motion-memory.js 的 config 命令、状态视图、mm-settings 设置页曾经各存一份，
@@ -21,9 +92,10 @@ import { reconstructAt } from './text-utils.mjs'
  */
 export const CONFIG_KEYS = [
   'enabled', 'inject', 'injectLimitBytes', 'root',
-  'recentOverviewN', 'cascadeDepth', 'archiveDays', 'summaryCharsK',
+  'recentOverviewN', 'cascadeDepth', 'activeMaxRefs', 'eventScanMonths', 'summaryCharsK',
   'queryHistoryN', 'updateHistoryN', 'historyPageSize',
-  'decayDays', 'activeNotify', 'readTrimChars', 'summaryInjectChars',
+  'decayDays', 'activeNotify', 'readTrimChars',
+  'decay', 'archivePolicy', 'chat',
   'activeNoModelSummarize', 'queryOtherAgents',
   'injectUserProfile', 'injectUserReqs', 'autoUpdateCheck', 'updatePolicy',
 ]
@@ -758,7 +830,7 @@ export function createCore(ctx) {
       enabled: true, inject: true, injectLimitBytes: 4096,
       root: globalDefaultRoot(),
       recordModel: { provider: '', model: '' },
-      recentOverviewN: 3, cascadeDepth: 3, archiveDays: 30,
+        recentOverviewN: 3, cascadeDepth: 3, activeMaxRefs: 50, eventScanMonths: 3,
       // 总结摘要字数（k token，默认 2）：统一控制 ①works 记录链总量预算 ②B-2 注入【本会话现有工作信息】软限制；
       // 换算走 estimateTokens+langTokens（中文约 1.5 字/token）。旧 activeWorksTokens 值迁移到此。
       summaryCharsK: 2,
@@ -767,24 +839,30 @@ export function createCore(ctx) {
       autoUpdateCheck: true,
       queryHistoryN: 0, updateHistoryN: 0, historyPageSize: 20,
       rootUserSet: false,
-      // 检索时间衰减（天）：周期/活跃索引引用得分按此线性衰减（默认 30 天 100%→20%）
-      decayDays: 30,
-      // 当前活跃启用得分（v6）：模型通过上下文判断挂回/晋升时触发计分——补充区记忆挂回当前活跃 +score；
-      // 移动回重要 +score×boost（短时间多分）
-      activeUsageScore: { enabled: false, score: 1, boost: 2 },
-      // 活跃索引 score 参数（v5 可配置）：初始分 + 衰减下限 + 淘汰阈值
-      indexScore: {
-        period: 5, event: 3, keyword: 2,
-        floor: 0.2,   // 衰减下限（score 最低保留比例，默认 20%）
-        threshold: 0.3, // 淘汰阈值（衰减后低于此分则从索引移除）
-        maxRefs: 50,  // refs 最大条数
-        scanMonths: 3, // 事件区定向扫描的月份窗口（新→旧，最近 N 个月）
-      },
+        // 检索回看天数（天）：周期记忆（近 N 天）进入关键词检索与语义索引的时间窗；强度衰减走 decay 半衰期模型
+        decayDays: 30,
+        // 挂回/晋升是否记录 reattach / restore 强度事件（提升系数由 decay.reattachBoost / restoreBoost 决定）
+        activeUsageScore: { enabled: false },
+        // 记忆强度/衰减模型（跨会话记忆 v7）：半衰期 S + 保持率 R = 0.5^(闲置天数/S)
+        decay: {
+          s0: 7, sMax: 180, alpha: 0.3, beta: 2, correctPenalty: 0,
+          restoreFloor: 14, restoreBoost: 1.2, reattachBoost: 1.1, cooldownDays: 7,
+          s0ByKind: { keyword: 14, event: 7, period: 7, works: 5, 'no-model': 3 },
+        },
+        // 倒序归档策略：容量 + 闲置双门槛，按保持率 R 升序淘汰（同 R 按更旧优先）
+        archivePolicy: {
+          enabled: true, maxItems: 200, idleDays: 30, keepRatio: 0.25, batchMax: 20,
+        },
+        // 外部会话与记忆文档（v11）：wb=WorkBuddy、qw=千问办公；wb_memory / qw_memory 为两平台的随手记/长期记忆文档
+        // 空 = 自动发现默认路径；paths 为附加文档路径（文件或目录）
+        chat: {
+          wb: { root: '' },
+          qw: { root: '', profile: '' },
+          wbMemory: { paths: [] },
+          qwMemory: { paths: [] },
+        },
       // 活跃变更注入通知：默认开；agent 可 memory_notify 按会话关闭
       activeNotify: true, readTrimChars: 500,
-      // 对话跟踪摘要注入长度上限（字符）：对话跟踪工具每轮更新活跃摘要后，
-      // 注入其他会话的摘要截取长度（默认 300，中文语义完整）
-      summaryInjectChars: 300,
       // 无模型降级：无模型时是否允许规则提取生成会话工作摘要（默认关；开启后摘要落盘无模型记忆整理区）
       activeNoModelSummarize: false,
       // 智能体归属：默认只查本智能体（创建者）的记忆；true = 扩大到查询其他智能体记忆（管理员始终全量）

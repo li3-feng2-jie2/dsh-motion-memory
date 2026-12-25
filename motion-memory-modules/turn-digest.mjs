@@ -789,19 +789,20 @@ export function formatTurnSpec(spec, indexes, opts) {
   for (const sc of spec.scopes || []) {
     const index = indexes.get(sc.sid)
     if (!index) { out.push('【' + sc.sid + '】（会话日志不可用）'); continue }
-    const turnNums = expandTurns(sc.turns, index.maxTurn)
-    if (!turnNums.length) {
+    const asc = expandTurns(sc.turns, index.maxTurn)
+    if (!asc.length) {
       out.push('【' + sc.sid + '】（请求轮次 ' + turnRangesLabel(sc.turns) + ' 超出范围：会话共 ' + (index.maxTurn || 0) + ' 轮）')
       continue
     }
+    const turnNums = sc.desc ? asc.slice().reverse() : asc
     const modeLabel = sc.mode === 'user' ? '只看用户'
       : sc.mode === 'last' ? '用户 + 末步输出'
         : sc.mode === 'tail' ? '用户 + 末尾 ' + (sc.tailN || 1) + ' 步'
           : sc.mode === 'step' ? '步骤 ' + sc.stepFrom + (sc.stepTo !== sc.stepFrom ? '-' + sc.stepTo : '')
             : '整轮'
-    const span = turnNums.length === 1 ? String(turnNums[0])
-      : (turnNums.length ? turnNums[0] + '-' + turnNums[turnNums.length - 1] + '（' + turnNums.length + ' 轮）' : '（空）')
-    const head = '【' + sc.sid + '｜轮次 ' + span + '｜' + modeLabel + '｜会话共 ' + (index.maxTurn || 0) + ' 轮】'
+    const span = asc.length === 1 ? String(asc[0])
+      : (asc.length ? asc[0] + '-' + asc[asc.length - 1] + '（' + asc.length + ' 轮）' : '（空）')
+    const head = '【' + sc.sid + '｜轮次 ' + span + '｜' + modeLabel + '｜会话共 ' + (index.maxTurn || 0) + ' 轮' + (sc.desc ? '｜倒序' : '') + '】'
     const body = formatTurnDigest(index, turnNums, sc.mode, sc)
     const cLines = o.withCompaction === false ? [] : compactionLines(index, new Set(turnNums), 8)
     const block = [head]

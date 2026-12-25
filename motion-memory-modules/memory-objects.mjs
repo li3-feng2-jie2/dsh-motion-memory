@@ -24,10 +24,14 @@ export function histEntry(op, meta) {
     modelProvider: meta && meta.modelProvider,
     modelName: meta && meta.modelName,
     toolContext: meta && meta.toolContext,
-    // v5：调用定位——step（会话内第几步调用）；times（同 agent+会话 防重合并后的阅读时间数组）
-    step: meta && meta.step,
-    times: meta && meta.times,
-  }
+      // v5：调用定位——step（会话内第几步调用）；times（同 agent+会话 防重合并后的阅读时间数组）
+      step: meta && meta.step,
+      times: meta && meta.times,
+      // v7：更新语义子类型（extend/refine/correct/merge/reinforce/trim/link/unknown）与净增字符数
+      updateKind: meta && meta.updateKind,
+      updateKindSource: meta && meta.updateKindSource,
+      charsDelta: meta && meta.charsDelta,
+    }
 }
 
 /** 溯源引用构造：会话@轮次[:stepN]（meta 有 session+turn 时；step 可选） */
@@ -43,7 +47,7 @@ export function turnRefOfMeta(meta) {
 /** 新建关键词记忆对象（newKeywordObj） */
 export function newKeywordObj(title, content, reason, meta, links) {
   // 归属兜底：无独立 agent.id 时用会话 id（谁创建的记到谁名下）
-  const me = { agent: (meta && (meta.agent || meta.session)) || '', session: (meta && meta.session) || '', turn: (meta && meta.turn) || 0 }
+      const me = { agent: (meta && (meta.agent || meta.session)) || '', session: (meta && meta.session) || '', turn: (meta && meta.turn) || 0, step: (meta && meta.step) || 0 }
   // v4：自动挂载到本智能体活跃文件（parents 加 active 引用；autoLink 会登记）
   const parents = (links && links.parents) ? links.parents.slice() : []
   const mg = meta && meta.agent

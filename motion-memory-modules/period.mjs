@@ -17,6 +17,9 @@ import { histEntry, eventFileName, sanitizeFile } from './memory-objects.mjs'
 import { parts, ymdPath, ymPath, stamp, isEventRel } from './time-utils.mjs'
 import { reconstructAt } from './text-utils.mjs'
 import { SCOPE_DEFAULTS, scopeLabelOf } from './period-scope.mjs'
+import { strengthOf } from './strength.mjs'
+import { activeMaxRefsOf, periodClueBudgetOf, organizeAutoApproveOf } from './core.mjs'
+import { isModelAuthorized, approvalOutcomeAllowed } from './context-rules.mjs'
 
 export function createPeriod(core, deps) {
   const {
@@ -30,7 +33,7 @@ export function createPeriod(core, deps) {
     activeRecordsContextText, chunkCompress, sweepSpilledQueues,
     runTurnSummary, appendTurnToAggregate, applyEconomize,
     readAgentActive, activeIndexPath, refreshActiveIndex, writeActive, archiveWorksSegment,
-    queryDayCount, readStepRange, stepsToText, readTurnUserText, readTurnRef,
+    readStepRange, stepsToText, readTurnUserText, readTurnRef,
     upsertEmbedding, pushDiff, reloadConfigIfChanged, readSessionLogFrames,
   } = deps || {}
 
@@ -50,7 +53,12 @@ export function createPeriod(core, deps) {
   function periodCfg() {
     const c = cfg()
     if (!c.admin) c.admin = {}
-    if (!c.admin.period) c.admin.period = { enabled: false, intervalDays: 1, intervalHours: 0, scope: 1, scopeDetail: 'events-nomodel', useTools: true, impactPercent: 100, impactCount: 0, economize: [], truncK: 2, skipRecentDays: 14, agents: [] }
+    if (!c.admin.period) c.admin.period = { enabled: false, intervalDays: 1, intervalHours: 0, scope: 1, scopeDetail: 'events-nomodel', useTools: true, impactPercent: 100, impactCount: 0, economize: [], truncK: 2, skipRecentDays: 14, agents: [], clueMode: 'auto', batchBudgetTokens: 100000, minWindowTokens: 1000000, autoApprove: false }
+    const pc0 = c.admin.period
+    if (!pc0.clueMode) pc0.clueMode = 'auto'
+    if (!(Number(pc0.batchBudgetTokens) > 0)) pc0.batchBudgetTokens = 100000
+    if (!(Number(pc0.minWindowTokens) > 0)) pc0.minWindowTokens = 1000000
+    if (pc0.autoApprove === undefined) pc0.autoApprove = false
     const pc = c.admin.period
     if (!Array.isArray(pc.agents)) pc.agents = []
     // 最近 N 天素材不总结：默认 14，最小 14（0/缺省/小于 14 一律回退默认 14，保证近期记忆不被过早压缩）
@@ -81,13 +89,9 @@ export function createPeriod(core, deps) {
     return allAgentKeys()
   }
   function periodDirFor(d) { const q = parts(d || new Date()); return p(periodBaseDir(), q.y, q.m) }
-  // 影响度：查询次数（accessedCount）+ 时间衰减（线性 100%→20%）
+  // 影响度（v7）：统一强度模型——保持率 R（0..1，越近期/越强越高），取代旧「查询天数×时间系数」实现
   function impactScore(obj, nowMs) {
-    const created = parseIso(obj.createdAt) || nowMs
-    const days = Math.max(0, (nowMs - created) / 86400000)
-    const timeFactor = Math.max(0.2, 1 - days * 0.8 / 30) // 30 天线性降到 20%
-    const accessed = (obj.history || []).filter(h => h.op === 'query').reduce((n, h) => n + queryDayCount(h), 0)
-    return accessed * 2 * timeFactor + timeFactor
+    return strengthOf(obj, cfg().decay, nowMs).R
   }
   // 找到最近 auto 周期文件（跳过 manual），返回 {path, obj} 或 null
   async function lastAutoPeriodFile() {
@@ -207,6 +211,124 @@ export function createPeriod(core, deps) {
       return parts.join('\n').slice(0, 8000)
     } catch (e) { return '' }
   }
+  // ── v13 线索模式（实验性）：不把会话原文当素材，只给"确定性线索"（会话/关键词/事件+坐标） ──
+  function clueTurnsRange(turns) {
+    const arr = [...new Set((turns || []).map(Number).filter(n => n > 0))].sort((a, b) => a - b)
+    if (!arr.length) return ''
+    const out = []
+    let s = arr[0], pv = arr[0]
+    for (let i = 1; i < arr.length; i++) {
+      const n = arr[i]
+      if (n === pv + 1) { pv = n; continue }
+      out.push(s === pv ? String(s) : s + '-' + pv)
+      s = pv = n
+    }
+    out.push(s === pv ? String(s) : s + '-' + pv)
+    return out.join(',')
+  }
+
+  function clueRefOfHistory(h) {
+    if (!h || !h.session) return ''
+    return String(h.session) + '@' + Number(h.turn || 0) + (h.step ? ':step' + Number(h.step) : '')
+  }
+
+  async function clueModeOn(mc) {
+    const pc = periodCfg()
+    const mode = String(pc.clueMode || 'auto').toLowerCase()
+    if (mode === 'clue') return true
+    if (mode === 'legacy') return false
+    try {
+      const llmSvc = ctx.get('llm')
+      if (!llmSvc || typeof llmSvc.resolveModelInfo !== 'function' || !mc || !mc.provider || !mc.model) return false
+      const info = await llmSvc.resolveModelInfo(mc.provider, mc.model)
+      const win = Number(info && info.context && info.context.contextWindow) || 0
+      return win >= periodClueBudgetOf(cfg()).minWindowTokens
+    } catch (e) { return false }
+  }
+
+  async function buildClues(evsFiltered, rangeFrom, rangeTo, periodOwner) {
+    // 1) 各会话末尾工作线索（来自各智能体活跃 works 的每会话最后轮次线索，已有，不读会话正文）
+    const workClues = {}
+    try {
+      for (const f of await listFiles(activeDir(), false)) {
+        if (f.name === 'active.json' || !f.name.endsWith('.json')) continue
+        const o = await readJson(f.path)
+        if (!o || isTombstone(o)) continue
+        const ws = Array.isArray(o.works) ? o.works : (Array.isArray(o.records) ? o.records : [])
+        for (const w of ws) {
+          if (!w || !w.sid || String(w.sid).indexOf('period:') === 0) continue
+          workClues[String(w.sid)] = String(w.title || '') + (w.text ? '：' + String(w.text) : '')
+        }
+      }
+    } catch (e) {}
+    // 2) 周期内会话清单（只查轮次号，不读原文）
+    const sessions = await listSessionsInRange(rangeFrom || undefined, rangeTo || undefined)
+    const sLines = []
+    const detail = []
+    for (const s of sessions) {
+      const turns = sessionTurnsOf(s.sid)
+      if (!turns.length) continue
+      const tr = clueTurnsRange(turns)
+      const clue = String(workClues[s.sid] || '').replace(/\s+/g, ' ').trim().slice(0, 200)
+      sLines.push({ createdAt: parseIso(s.createdAt) || 0, line: '【会话】' + s.sid + '@' + tr + '（共' + turns.length + '轮）' + (clue ? '· 末轮线索：' + clue : '') })
+      detail.push({ sid: s.sid, turns: tr, lastTurn: turns[turns.length - 1], count: turns.length })
+    }
+    // 3) 关键词线索：周期窗口内被创建/更新/查询/挂回的关键词 + 触发坐标（会话@轮次:步）
+    const kwLines = []
+    const kwDetail = []
+    for (const f of await listFiles(importantDir(), false)) {
+      const o = await readJson(f.path)
+      if (!o || isTombstone(o) || o.kind !== 'keyword') continue
+      if (periodOwner && ownerOf(o) !== periodOwner) continue
+      const hist = Array.isArray(o.history) ? o.history : []
+      const refs = []
+      const ops = new Set()
+      for (const h of hist) {
+        if (!h) continue
+        const t = parseIso(h.at) || 0
+        if (rangeFrom && t && t < rangeFrom) continue
+        if (rangeTo && t && t > rangeTo) continue
+        if (!h.session && !h.turn) continue
+        const r = clueRefOfHistory(h)
+        ops.add(String(h.op || 'update'))
+        if (r && refs.indexOf(r) < 0) refs.push(r)
+      }
+      if (!refs.length) continue
+      kwLines.push({ createdAt: Math.max(...hist.map(h => parseIso(h && h.at) || 0), 0), line: '【关键词】' + (o.title || '') + '（' + [...ops].join('/') + '）：' + refs.slice(0, 6).join('、') + (refs.length > 6 ? ' 等' + refs.length + '处' : '') })
+      kwDetail.push({ title: o.title || '', refs: refs.slice(0, 20) })
+    }
+    // 4) 事件/无模型/补充区线索
+    const evLines = evsFiltered.map(e => {
+      const o = e.obj || {}
+      const refs = []
+      if (o.sessionRef && o.sessionRef.sessionId) refs.push(o.sessionRef.sessionId + '@' + (o.sessionRef.turn || '?'))
+      for (const sc of (Array.isArray(o.sourceChain) ? o.sourceChain : []).slice(0, 3)) {
+        const t = String(sc || '')
+        if (t && refs.indexOf(t) < 0) refs.push(t)
+      }
+      return { createdAt: parseIso(o.createdAt) || 0, line: '【事件】' + (o.title || '') + (refs.length ? '（' + refs.slice(0, 3).join('、') + '）' : '') }
+    })
+    const all = [...sLines, ...kwLines, ...evLines].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+    return { lines: all.map(x => x.line), detail, kwDetail }
+  }
+
+  function clueDetailText(clueInfo) {
+    const lines = ['【详情记录（会话）】坐标：会话id@轮次[:步]（用 memory_query openTurn="会话id@轮次:user/last" 查回原会话找线索；按新→旧排列）']
+    const ds = (clueInfo && clueInfo.detail) || []
+    for (const d of ds.slice(0, 80)) {
+      lines.push('- ' + d.sid + '@' + d.turns + (d.count ? '（' + d.count + ' 轮）' : ''))
+    }
+    if (ds.length > 80) lines.push('- …其余 ' + (ds.length - 80) + ' 个会话见 sessionTurns/会话索引')
+    const kws = (clueInfo && clueInfo.kwDetail) || []
+    if (kws.length) {
+      lines.push('【关键词溯源】')
+      for (const k of kws.slice(0, 40)) lines.push('- ' + k.title + '：' + k.refs.join('、'))
+      if (kws.length > 40) lines.push('- …其余 ' + (kws.length - 40) + ' 个关键词')
+    }
+    return lines.join('\n')
+  }
+
+  // 执行一次周期总结
   // 执行一次周期总结
   async function runPeriodSummary(meta, force, useSessionModel, extra) {
     const pc = periodCfg()
@@ -252,6 +374,8 @@ export function createPeriod(core, deps) {
       extraJson: mc.extraJson,
     }
     if (!opts.provider || !opts.model) return { ok: false, text: '未配置管理员模型（定时周期或全局）' }
+    // v13 实验性：线索模式（auto 按模型窗口≥门槛自动，clue 强制，legacy 旧原文素材）
+    const clue = await clueModeOn(mc)
     // 收集事件记忆（未总结过的；历史重总结可忽略 summarizedAt 标记）
     const evs = []
     for (const f of await listFiles(dailyBaseDir(), true)) {
@@ -324,7 +448,7 @@ export function createPeriod(core, deps) {
       }
     }
     let sessionItems = []
-    if (scope >= 2) {
+    if (scope >= 2 && !clue) {
       const sess = await listSessionsInRange(rangeFrom || undefined, rangeTo || undefined)
       if (sess.length) {
         const summarizable = []
@@ -371,6 +495,10 @@ export function createPeriod(core, deps) {
         }
       }
     }
+    // v13 线索模式：收集确定性线索（会话末轮/关键词溯源/事件），不读会话原文；按新→旧排序
+    const clueFrom = rangeFrom || ((extra && (extra.from || extra.to)) ? 0 : winFrom)
+    const clueInfo = clue ? await buildClues(evsFiltered, clueFrom, rangeTo, periodOwner) : null
+
     // 影响度筛选：count>0 用 count，否则用 percent（仅对事件素材）
     let selected = evsFiltered
     const count = Math.max(0, Number(pc.impactCount) || 0)
@@ -392,23 +520,51 @@ export function createPeriod(core, deps) {
         if (rangeTo && t > rangeTo) return false
         return true
       })
-      if (!hasWin && !sessionItems.length) {
+      if (!hasWin && !sessionItems.length && !(clueInfo && clueInfo.lines.length)) {
         return { ok: true, text: '可总结窗口（最近 ' + Math.round(skipMs / 86400000) + ' 天 ~ 最近 7 天）内无可总结内容，自动放弃', skipped: true }
       }
     }
-    if (!selected.length && !sessionItems.length) return { ok: true, text: '周期内无未总结的事件记忆' + (scope >= 2 ? '且无会话素材' : ''), skipped: true }
-    // 组装 items（事件 + 会话素材）
-    // v4 #3：管理员上下文装在素材最前面（占 summaryPercent 预算）
-    const adminCtx = await adminContextText(Math.floor(estimateTokens('', opts.langTokens) * 0 + (Number(opts.contextTokens) || 128000) * (Number(opts.percent) || 50) / 100 / 4))
-    // v5：压缩当前活跃（各智能体记录链尾部）→ 作为周期总结的状态素材（"活跃末尾下沉"）
-    const activeCtx = await activeRecordsContextText(periodOwner || undefined)
-    const eventItems = selected.map(e => ({ id: e.rel, text: '【' + e.obj.title + '】' + (e.obj.content || '') }))
-    const sessItems = sessionItems.map(s => ({ id: s.sid + '@' + s.turn, text: '【会话轮次 ' + s.sid + '@' + s.turn + '】' + s.text }))
-    const pre = []
-    if (adminCtx) pre.push({ id: 'admin-context', text: adminCtx })
-    if (activeCtx) pre.push({ id: 'active-context', text: activeCtx })
-    const base = pre.length ? pre.concat(eventItems, sessItems) : eventItems.concat(sessItems)
-    const res = await chunkCompress(base, opts, Object.assign({}, meta, { delegateBlocks: !!(pc.model && pc.model.delegateBlocks) }), '周期总结 ' + ymdPath(new Date()) + '（' + scopeLabelOf(scope, scopeDetail) + '）')
+    if (!selected.length && !sessionItems.length && !(clueInfo && clueInfo.lines.length)) return { ok: true, text: '周期内无未总结的事件记忆' + (scope >= 2 && !clue ? '且无会话素材' : (clue ? '且无线索' : '')), skipped: true }
+    // 组装 items；v13 线索模式：只用线索清单（不塞会话原文/管理员上下文），按批预算（默认 100k tokens）顺序处理，完成一批再下一批
+    let res
+    let usedClue = !!(clue && clueInfo)
+    if (usedClue) {
+      const budget = periodClueBudgetOf(cfg()).batchBudgetTokens
+      const lang = adminCfg().langTokens
+      const batches = []
+      let cur = []
+      let curTok = 0
+      for (const ln of clueInfo.lines) {
+        const tk = estimateTokens(String(ln), lang) + 6
+        if (cur.length && curTok + tk > budget) { batches.push(cur); cur = []; curTok = 0 }
+        cur.push(ln); curTok += tk
+      }
+      if (cur.length) batches.push(cur)
+      if (!batches.length) return { ok: true, text: '周期内无线索可总结', skipped: true }
+      const contents = []
+      const chains = []
+      let failed = ''
+      for (let bi = 0; bi < batches.length; bi++) {
+        const items = batches[bi].map((ln, k) => ({ id: 'clue-' + (bi + 1) + '-' + (k + 1), text: ln }))
+        const r2 = await chunkCompress(items, opts, Object.assign({}, meta, { delegateBlocks: !!(pc.model && pc.model.delegateBlocks) }), '周期线索 ' + ymdPath(new Date()) + '（' + scopeLabelOf(scope, scopeDetail) + ' 批' + (bi + 1) + '/' + batches.length + '）')
+        if (!r2 || !r2.ok) { failed = (r2 && r2.error) || '未知错误'; break }
+        if (r2.content) contents.push((batches.length > 1 ? '［批' + (bi + 1) + '］' : '') + r2.content)
+        for (const c of (r2.chain || [])) if (chains.indexOf(c) < 0) chains.push(c)
+      }
+      if (!contents.length) return { ok: false, text: '周期总结（线索批）失败：' + (failed || '空返回') }
+      res = { ok: true, content: contents.join('\n'), chain: chains }
+    } else {
+      const adminCtx = await adminContextText(Math.floor(estimateTokens('', opts.langTokens) * 0 + (Number(opts.contextTokens) || 128000) * (Number(opts.percent) || 50) / 100 / 4))
+      // v5：压缩当前活跃（各智能体记录链尾部）→ 作为周期总结的状态素材（"活跃末尾下沉"）
+      const activeCtx = await activeRecordsContextText(periodOwner || undefined)
+      const eventItems = selected.map(e => ({ id: e.rel, text: '【' + e.obj.title + '】' + (e.obj.content || '') }))
+      const sessItems = sessionItems.map(s => ({ id: s.sid + '@' + s.turn, text: '【会话轮次 ' + s.sid + '@' + s.turn + '】' + s.text }))
+      const pre = []
+      if (adminCtx) pre.push({ id: 'admin-context', text: adminCtx })
+      if (activeCtx) pre.push({ id: 'active-context', text: activeCtx })
+      const base = pre.length ? pre.concat(eventItems, sessItems) : eventItems.concat(sessItems)
+      res = await chunkCompress(base, opts, Object.assign({}, meta, { delegateBlocks: !!(pc.model && pc.model.delegateBlocks) }), '周期总结 ' + ymdPath(new Date()) + '（' + scopeLabelOf(scope, scopeDetail) + '）')
+    }
     if (!res.ok) return { ok: false, text: '周期总结失败：' + res.error }
     // 写周期文件（auto 或 manual）
     const d = new Date()
@@ -425,8 +581,8 @@ export function createPeriod(core, deps) {
       scope, scopeLabel: scopeLabelOf(scope, scopeDetail), scopeDetail,
       range: { from: rangeFrom || null, to: rangeTo || null },
       reason: '定时周期模式' + (trigger === 'manual' ? '手动触发' : '自动触发'),
-      content: res.content || '',
-      links: { parents: [], children: [] },
+      content: (res.content || '') + (usedClue ? '\n\n' + clueDetailText(clueInfo) : ''),
+      links: { parents: [], children: usedClue ? (clueInfo.detail || []).slice(0, 80).map(d => ({ kind: 'turn', ref: d.sid + '@' + d.lastTurn, location: 'session' })) : [] },
       createdAt: nowIso(), updatedAt: nowIso(), lastAccessedAt: nowIso(),
       createdBy: { agent: 'memory-admin', session: meta && meta.session, turn: meta && meta.turn, scope, scopeDetail },
       lastModifiedBy: { agent: 'memory-admin', session: meta && meta.session, turn: meta && meta.turn, scope, scopeDetail },
@@ -434,7 +590,9 @@ export function createPeriod(core, deps) {
       history: [histEntry('create', { agent: 'memory-admin', note: '周期总结（' + scopeLabelOf(scope, scopeDetail) + '）', scope, scopeDetail })],
       sourceChain: res.chain || [],
       coveredEvents: selected.map(e => e.rel),
-      sessionTurns: sessionItems.map(s => s.sid + '@' + s.turn),
+      sessionTurns: usedClue ? (clueInfo.detail || []).map(d => d.sid + '@' + d.lastTurn) : sessionItems.map(s => s.sid + '@' + s.turn),
+      clueMode: usedClue,
+      detailRefs: usedClue ? (clueInfo.detail || []) : undefined,
     }
     await writeJson(path, obj)
     upsertEmbedding(relOf(path), obj.title, obj.content, 'period').catch(() => {})  // P0-1：周期文件入语义索引
@@ -598,7 +756,7 @@ export function createPeriod(core, deps) {
           a.obj.records = a.obj.records || []
           a.obj.records.unshift({ op: 'prepend', key: 'period:' + periodRel, text: entry.text, refs: entry.refs, at: entry.updatedAt })
         }
-        const recMax = Math.max(1, Number(cfg().indexScore && cfg().indexScore.maxRefs) || 50)
+        const recMax = activeMaxRefsOf(cfg())
         const arr = Array.isArray(a.obj.works) ? a.obj.works : (a.obj.records || [])
         if (arr.length > recMax) { if (Array.isArray(a.obj.works)) a.obj.works = arr.slice(0, recMax); else a.obj.records = arr.slice(0, recMax) }
         a.obj.updatedAt = nowIso()
@@ -820,22 +978,28 @@ export function createPeriod(core, deps) {
     const agent = (meta && meta.agent) || ''
     // 权限闸门：memory-admin（界面/定时）放行；其他 agent 会话触发需用户同意
     const isAdmin = String(agent) === 'memory-admin' || String(agent) === 'preset:memory-admin' || !agent
-    if (!isAdmin) {
-      let approved = false
-      try {
-        const approval = ctx.get('approval')
-        const execAgent = meta && meta._execAgent
-        if (approval && typeof approval.request === 'function' && execAgent) {
-          const outcome = await approval.request({
-            agent: execAgent,
-            toolName: 'memory_period_run',
-            reason: '请求执行一次周期总结' + (useSessionModel ? '（使用会话主力模型）' : '（使用管理员模型）') + (args && args.scope ? '（方案' + args.scope + '）' : '') + '。周期总结会压缩未总结的事件记忆为中长期记忆。是否允许？',
-          })
-          approved = !!(outcome && (outcome.approved || outcome.result === 'approved'))
-        }
-      } catch (e) { approved = false }
-      if (!approved) return { ok: false, text: '周期总结需用户同意：请在设置界面手动触发，或用户批准后重试（本会话可用 memory cmd=period_run useSessionModel=true 用主力模型执行）' }
-    }
+      if (!isAdmin) {
+        const gSid = (meta && meta.session) || ''
+        let approved = !!(state.organizeGrants && gSid && (state.organizeGrants.get(gSid) || 0) > Date.now())
+        try {
+          // v13：设置开启自动允许，或当前模型在 compress.authorizedModels（deepseek-account 隐式授权）→ 直接放行
+          if (organizeAutoApproveOf(cfg())) approved = true
+          else if (isModelAuthorized(meta && meta.modelProvider, meta && meta.modelName, ((cfg().compress || {}).authorizedModels))) approved = true
+          else {
+            const approval = ctx.get('approval')
+            const execAgent = meta && meta._execAgent
+            if (approval && typeof approval.request === 'function' && execAgent) {
+              const outcome = await approval.request({
+                agent: execAgent,
+                toolName: 'memory_period_run',
+                reason: '请求执行一次周期总结' + (useSessionModel ? '（使用会话主力模型）' : '（使用管理员模型）') + (args && args.scope ? '（方案' + args.scope + '）' : '') + '。周期总结会压缩未总结的事件记忆为中长期记忆。是否允许？',
+              })
+              approved = approvalOutcomeAllowed(outcome)
+            }
+          }
+        } catch (e) { approved = false }
+        if (!approved) return { ok: false, text: '周期总结需用户同意：请在设置界面手动触发，或在设置开启「自动允许整理」/把当前模型加入会话压缩授权列表，或用户批准后重试（本会话可用 memory cmd=period_run useSessionModel=true 用主力模型执行）' }
+      }
     const targets = await periodTargets().catch(() => [])
     const results = []
     for (const ow of targets) {

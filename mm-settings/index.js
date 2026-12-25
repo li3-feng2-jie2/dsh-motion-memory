@@ -6,12 +6,14 @@
 // 配置固定位在会话工作区之外，读写走原生 node:fs（同 motion-memory.js），
 // 不受会话文件沙箱限制；记忆文件操作仍走 ctx.fs（沙箱）。
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync } from 'node:fs'
 // DSH 0.1.5：connection.rpc.handle 从插件侧调用必抛
 // "cannot get property webServer without inject"，改由本模块直接注册 webServer 路由
 // 并复刻 client-request/server-response 协议（详见模块头注释）。
 import { registerRpcChannel } from '../motion-memory-modules/rpc-route.mjs'
-import { CONFIG_KEYS, writeFileAtomicSync } from '../motion-memory-modules/core.mjs'
+import { CONFIG_KEYS, writeFileAtomicSync, mergeChatConfig } from '../motion-memory-modules/core.mjs'
+import { strengthOf, normDecay } from '../motion-memory-modules/strength.mjs'
+import { chatPaths } from '../motion-memory-modules/chat-sessions.mjs'
 
 export const name = 'mm-settings'
 // webServer：DSH 0.3.0 起 webserver 的激活晚于插件 apply，通道注册必须等它就绪
@@ -175,9 +177,9 @@ export function apply(ctx) {
     return {
       enabled: true, inject: true, injectLimitBytes: 4096,
       root: '', recordModel: { provider: '', model: '' },
-      recentOverviewN: 3, cascadeDepth: 3, archiveDays: 30,
+      recentOverviewN: 3, cascadeDepth: 3, activeMaxRefs: 50, eventScanMonths: 3,
       queryHistoryN: 0, updateHistoryN: 0, historyPageSize: 20,
-      activeUsageScore: { enabled: false, score: 1, boost: 2 },
+      activeUsageScore: { enabled: false },
       admin: {
         enabled: false, model: { provider: '', model: '' },
         contextTokens: 128000, summaryPercent: 50,
@@ -219,6 +221,12 @@ export function apply(ctx) {
           { percent: 60, action: 'remind' },
           { percent: 40, action: 'remind' },
         ],
+      },
+      chat: {
+        wb: { root: '' },
+        qw: { root: '', profile: '' },
+        wbMemory: { paths: [] },
+        qwMemory: { paths: [] },
       },
       profiles: [{ id: 'default', type: '默认配置', models: [] }],
       confirmPrefs: {},
@@ -579,16 +587,22 @@ export function apply(ctx) {
         // 2026-09-19 修复：此前 flatten 漏了这两个键，客户端 cfg.injectUserProfile 恒为 undefined，
         // 而客户端用 `!== false` 判定 → 两个复选框永远显示打勾，与真实配置（可能为 false）脱节。
         injectUserProfile: c.injectUserProfile !== false, injectUserReqs: c.injectUserReqs !== false,
-        recentOverviewN: c.recentOverviewN || 3, archiveDays: c.archiveDays || 30,
+        recentOverviewN: c.recentOverviewN || 3, activeMaxRefs: c.activeMaxRefs === undefined ? 50 : c.activeMaxRefs, eventScanMonths: c.eventScanMonths === undefined ? 3 : c.eventScanMonths,
         cascadeDepth: c.cascadeDepth === undefined ? 3 : c.cascadeDepth,
         queryHistoryN: c.queryHistoryN || 0, updateHistoryN: c.updateHistoryN || 0, historyPageSize: c.historyPageSize || 20, queryOtherAgents: !!c.queryOtherAgents,
-        activeUsageScore: c.activeUsageScore || { enabled: false, score: 1, boost: 2 },
+        activeUsageScore: c.activeUsageScore || { enabled: false },
         decayDays: c.decayDays || 30, activeNotify: c.activeNotify !== false, readTrimChars: c.readTrimChars || 500,
         // 2026-09-19 修复（同 flatten 漏键那一类）：autoUpdateCheck 此前既不在 flatten 也不在 config-set 的
         // baseKeys 里 → 界面复选框恒显示打勾、且勾了也存不下去。新增 updatePolicy（更新范围）一并放行。
         autoUpdateCheck: c.autoUpdateCheck !== false,
         updatePolicy: (c.updatePolicy === 'exact' || c.updatePolicy === 'family') ? c.updatePolicy : 'epoch',
         recordModel: { provider: (c.recordModel && c.recordModel.provider) || '', model: (c.recordModel && c.recordModel.model) || '' },
+          chat: {
+            wb: { root: String((c.chat && c.chat.wb && c.chat.wb.root) || '') },
+            qw: { root: String((c.chat && c.chat.qw && c.chat.qw.root) || ''), profile: String((c.chat && c.chat.qw && c.chat.qw.profile) || '') },
+            wbMemory: { paths: Array.isArray(c.chat && c.chat.wbMemory && c.chat.wbMemory.paths) ? c.chat.wbMemory.paths : [] },
+            qwMemory: { paths: Array.isArray(c.chat && c.chat.qwMemory && c.chat.qwMemory.paths) ? c.chat.qwMemory.paths : [] },
+          },
         admin: {
           enabled: !!adm.enabled,
           model: fmt(adm.model),
@@ -620,7 +634,8 @@ export function apply(ctx) {
           periodTruncK: period.truncK || 2,
           periodEconomize: period.economize || 'none',
           periodSkipRecent: (period.skipRecentDays === undefined || period.skipRecentDays === null) ? 14 : period.skipRecentDays,
-          periodAgents: Array.isArray(period.agents) ? period.agents.map(String) : [],
+            periodAgents: Array.isArray(period.agents) ? period.agents.map(String) : [],
+            periodClueMode: period.clueMode || 'auto', periodBatchBudget: Number(period.batchBudgetTokens) || 100000, periodMinWindow: Number(period.minWindowTokens) || 1000000, periodAutoApprove: !!period.autoApprove,
         },
       },
     }
@@ -756,8 +771,13 @@ export function apply(ctx) {
         const c = await readCfg()
         let changed = false
         const baseKeys = CONFIG_KEYS
-        for (const k of baseKeys) { if (patch[k] !== undefined && patch[k] !== c[k]) { c[k] = patch[k]; changed = true } }
+        for (const k of baseKeys) { if (k === 'chat') continue; if (patch[k] !== undefined && patch[k] !== c[k]) { c[k] = patch[k]; changed = true } }
         if (patch.root !== undefined && patch.root !== c.root) { c.rootUserSet = true }
+        if (patch.chat && typeof patch.chat === 'object') {
+          const r = mergeChatConfig(c.chat || (c.chat = {}), patch.chat)
+          c.chat = r.chat
+          if (r.changed) changed = true
+        }
         if (patch.recordModel && typeof patch.recordModel === 'object') {
           c.recordModel = c.recordModel || { provider: '', model: '' }
           if (patch.recordModel.provider !== undefined) c.recordModel.provider = String(patch.recordModel.provider)
@@ -821,7 +841,7 @@ export function apply(ctx) {
             if (pa.enhance !== undefined) a.enhance.enabled = !!pa.enhance
             if (pa.enhanceMaxDepth !== undefined) a.enhance.maxExpandDepth = Number(pa.enhanceMaxDepth)
           }
-          if (pa.period !== undefined || pa.periodDays !== undefined || pa.periodHours !== undefined || pa.periodMultiWindow !== undefined || pa.periodUseTools !== undefined || pa.periodImpactPercent !== undefined || pa.periodImpactCount !== undefined || pa.periodModel !== undefined || pa.periodSessionBounds !== undefined || pa.periodMemFiles !== undefined || pa.periodSkipRecent !== undefined || pa.periodAgents !== undefined) {
+          if (pa.period !== undefined || pa.periodDays !== undefined || pa.periodHours !== undefined || pa.periodMultiWindow !== undefined || pa.periodUseTools !== undefined || pa.periodImpactPercent !== undefined || pa.periodImpactCount !== undefined || pa.periodModel !== undefined || pa.periodSessionBounds !== undefined || pa.periodMemFiles !== undefined || pa.periodSkipRecent !== undefined || pa.periodAgents !== undefined || pa.periodAutoApprove !== undefined || pa.periodClueMode !== undefined || pa.periodBatchBudget !== undefined || pa.periodMinWindow !== undefined) {
             a.period = a.period || {}
             if (pa.period !== undefined) a.period.enabled = !!pa.period
             if (pa.periodDays !== undefined) a.period.intervalDays = Number(pa.periodDays)
@@ -834,12 +854,16 @@ export function apply(ctx) {
             if (pa.periodMemFiles !== undefined) a.period.memFiles = !!pa.periodMemFiles
             if (pa.periodSkipRecent !== undefined) a.period.skipRecentDays = Math.max(14, Number(pa.periodSkipRecent) || 14)
             if (pa.periodAgents !== undefined) a.period.agents = Array.isArray(pa.periodAgents) ? pa.periodAgents.map(String).filter(x => x && String(x).indexOf('preset:') === 0) : []
+            if (pa.periodAutoApprove !== undefined) a.period.autoApprove = !!pa.periodAutoApprove
+            if (pa.periodClueMode !== undefined) { const m = String(pa.periodClueMode); a.period.clueMode = (m === 'clue' || m === 'legacy') ? m : 'auto' }
+            if (pa.periodBatchBudget !== undefined) a.period.batchBudgetTokens = Math.max(2000, Number(pa.periodBatchBudget) || 100000)
+            if (pa.periodMinWindow !== undefined) a.period.minWindowTokens = Math.max(1000, Number(pa.periodMinWindow) || 1000000)
           }
           const hasModel = !!(a.model && a.model.provider && a.model.model)
           if (hasModel !== !!a.enabled) { a.enabled = hasModel; changed = true }
         }
-        // 子对象透传（indexScore / activeUsageScore / dedupJudge / semanticSearch）：整对象合并保存
-        for (const sk of ['indexScore', 'activeUsageScore', 'dedupJudge', 'semanticSearch']) {
+        // 子对象透传（activeUsageScore / dedupJudge / semanticSearch）：整对象合并保存
+        for (const sk of ['activeUsageScore', 'dedupJudge', 'semanticSearch']) {
           if (patch[sk] && typeof patch[sk] === 'object') {
             c[sk] = c[sk] || {}
             for (const k of Object.keys(patch[sk])) {
@@ -871,7 +895,7 @@ export function apply(ctx) {
         // 分层统计：本日新增 / 归档时间内 / 全部（事件含无模型整理记忆）
         const c = await readCfg()
         const r = rootOf(c)
-        const days = Math.max(1, Number(c.archiveDays) || 30)
+        const days = Math.max(1, Number(c.archivePolicy && c.archivePolicy.idleDays) || 30)
         const nd = new Date()
         const todayStr = nd.getFullYear() + '/' + pad(nd.getMonth() + 1) + '/' + pad(nd.getDate())
         const cutoff = Date.now() - days * 86400000
@@ -920,6 +944,29 @@ export function apply(ctx) {
         state.mmCache['stats-fp'] = { at: Date.now(), fp, data }
         return { ok: true, ...data }
       }
+      case 'chat-paths': {
+        const c = await readCfg()
+        return { ok: true, paths: chatPaths(c) }
+      }
+      case 'open-folder': {
+        const raw = String((payload && payload.path) || '').trim()
+        if (!raw) return { ok: false, text: '缺少路径' }
+        const dir = raw
+        try {
+          if (!existsSync(dir)) return { ok: false, text: '目录不存在：' + dir }
+          if (!statSync(dir).isDirectory()) return { ok: false, text: '不是文件夹：' + dir }
+        } catch (e) { return { ok: false, text: '路径不可访问：' + raw } }
+        try {
+          const cp = await import('node:child_process')
+          const win = process.platform === 'win32'
+          const cmd = win ? 'explorer.exe' : (process.platform === 'darwin' ? 'open' : 'xdg-open')
+          const arg = win ? dir.split('/').join('\\') : dir
+          const child = cp.spawn(cmd, [arg], { detached: true, stdio: 'ignore' })
+          if (child && typeof child.unref === 'function') child.unref()
+          return { ok: true, text: '已打开：' + dir }
+        } catch (e) { return { ok: false, text: '打开失败：' + String((e && e.message) || e) } }
+      }
+
       case 'diag': {
         const c = await readCfg()
         return { ok: true, cfgPath: cfgPath(), root: rootOf(c), wsRoot: wsRoot() }
@@ -1383,14 +1430,9 @@ export function apply(ctx) {
             else if (op === 'update') score += 2
             else if (op === 'forget' || op === 'restore') score += 1
           }
-          // 时间衰减：最近访问/操作时间基准，decayDays 天线性降到 floor（与核心 searchAllMemories 一致）
-          const lastAt = parseIso(o.lastAccessedAt) || lastOpTime(o) || 0
-          if (lastAt) {
-            const ageDays = Math.max(0, (Date.now() - lastAt) / 86400000)
-            const scDecay = Math.max(1, Number(c && c.decayDays) || 30)
-            const floor = Math.max(0.1, Number(c && c.indexScore && c.indexScore.floor) || 0.2)
-            score = score * Math.max(floor, 1 - ageDays / scDecay)
-          }
+          // 强度衰减（v7）：重放 history 得保持率 R（与核心 searchAllMemories 同一口径）
+          const st = strengthOf(o, normDecay(c && c.decay), Date.now())
+          score = score * st.R
           const links = (o.links && (Array.isArray(o.links.children) || Array.isArray(o.links.parents)))
             ? { children: Array.isArray(o.links.children) ? o.links.children : [], parents: Array.isArray(o.links.parents) ? o.links.parents : [] }
             : { children: [], parents: [] }

@@ -16,6 +16,7 @@ import { opLabel, deltaSummary } from './text-utils.mjs'
 // 轮次标记域（第一批）：openTurn 的 `@` 当前会话简写
 import { expandAtSession, expandSubRef } from './turn-marks.mjs'
 import { withDefaultView } from './turn-digest.mjs'
+import { eventScanMonthsOf } from './core.mjs'
 
 export function createQuery(core, deps) {
   const {
@@ -30,7 +31,7 @@ export function createQuery(core, deps) {
     resolveModelConfig, expandLinks, readTurnUserTextRetry, readAgentActive,
     activeIndexPath, touchActive, logQuery, recentQueries, readTurnRef, readSubagentMap,
     recordModelText, searchAllMemories, semanticHits, appendTurnUsage,
-    listSessions, listTurns, resolveAlias,
+    listSessions, listTurns, resolveAlias, readChatRef,
   } = deps || {}
 
   // 读取归档记录：优先用重要区 tombstone.movedTo 直接定位真实归档文件，
@@ -71,6 +72,36 @@ export function createQuery(core, deps) {
     const hit = await findArchive(title, owner)
     if (!hit) return null
     return { obj: hit.obj, path: hit.path, name: hit.name, archiveAt: archiveTimeOf(hit.obj, null), tombstonePath: '' }
+  }
+  // v13 实验性：周期总结文件只读打开（按标题或相对路径；不改 history、不拉起）
+  async function findPeriodByTitle(title) {
+    const t = String(title || '').trim()
+    if (!t) return null
+    try {
+      const files = await listFiles(periodBaseDir(), true)
+      files.sort((a, b) => String(b.path).localeCompare(String(a.path)))
+      for (const f of files) {
+        const o = await readJson(f.path)
+        if (!o || isTombstone(o) || o.kind !== 'period') continue
+        if (String(o.title || '') === t || relOf(f.path) === t) return { obj: o, path: f.path }
+      }
+    } catch (e) {}
+    return null
+  }
+
+  function periodReadText(o) {
+    const lines = ['【周期总结】' + (o.title || ''), '时间：' + (o.createdAt || '') + ' · 触发：' + (o.trigger || '') + ' · 范围：' + (o.scopeLabel || '') + (o.clueMode ? ' · 线索模式' : '')]
+    lines.push('【内容】' + (o.content || ''))
+    const refs = []
+    const ds = Array.isArray(o.detailRefs) ? o.detailRefs : []
+    for (const d of ds) if (d && d.sid) refs.push(d.sid + '@' + (d.turns || d.lastTurn || ''))
+    if (!refs.length) for (const st of (o.sessionTurns || [])) refs.push(String(st))
+    if (refs.length) {
+      lines.push('【详情记录（会话）】按新→旧；查回原会话：memory_query openTurn="<会话id>@<轮次>:user"（只看用户要求）/ :last（看结论），完整轮次去掉视图后缀')
+      for (const r of refs.slice(0, 60)) lines.push('- ' + r)
+    }
+    if (Array.isArray(o.coveredEvents) && o.coveredEvents.length) lines.push('【覆盖事件】' + o.coveredEvents.length + ' 条')
+    return lines.join('\n')
   }
 
   async function memCmdQuery(args, meta) {
@@ -186,7 +217,15 @@ export function createQuery(core, deps) {
     }
     // ① 轮次定位阅读（openTurn）：支持单轮/多轮/多会话与轻量视图（:user / :last / :tailN）
     if (args.openTurn) {
-      const rawRef = String(args.openTurn)
+      const rawInput = String(args.openTurn)
+      // 多平台会话与记忆文档（wb:/qw:/wb_memory:/qw_memory:）：交给 chat-sessions 读取器
+      if (/^\s*(wb|qw|wb_memory|qw_memory)\s*:/i.test(rawInput) && typeof readChatRef === 'function') {
+        const r = await readChatRef(rawInput, { cap: 32768, turns: args.turns, page: args.page })
+        await logQuery(meta.session, rawInput, null)
+        return { ok: !!(r && r.ok !== false), text: (r && r.text) || '（无结果）', data: { mode: 'chat' } }
+      }
+      // dsh: 前缀 = 等价于不带前缀的 DSH 会话引用
+      const rawRef = rawInput.replace(/(^|[;\n])\s*dsh\s*:/gi, '$1')
       // `@` 开头的会话段 = 当前会话简写（@12:last → <当前sid>@12:last）
       const atShort = /(^|[;\n])[ \t]*@/.test(rawRef)
       const curSid = (meta && meta.session) || ''
@@ -256,7 +295,14 @@ export function createQuery(core, deps) {
           fromArchive = true
         }
       }
-      if (!found) return { ok: false, text: '未找到标题：' + args.open + '（重要区和补充区均未找到；可先 keyword 搜索，或开启 queryOtherAgents 扩大范围）' }
+      if (!found) {
+        const pf = await findPeriodByTitle(args.open)
+        if (pf) {
+          await logQuery(meta.session, args.open, args.open).catch(() => {})
+          return { ok: true, text: periodReadText(pf.obj), data: { title: pf.obj.title, kind: 'period', clueMode: !!pf.obj.clueMode, content: pf.obj.content || '', sessionTurns: pf.obj.sessionTurns || [], detailRefs: pf.obj.detailRefs || [] } }
+        }
+      }
+      if (!found) return { ok: false, text: '未找到标题：' + args.open + '（重要区/补充区/周期记忆均未找到；可先 keyword 搜索，或开启 queryOtherAgents 扩大范围）' }
       found.obj.lastAccessedAt = nowIso()
       found.obj.history = found.obj.history || []
       // 防重（v5.1）：同 agent + 同会话 + 同一天 的重复阅读不新增记录，只追加时间到 times 数组
@@ -339,21 +385,22 @@ export function createQuery(core, deps) {
       return { ok: true, text: lines.join('\n'), data: { title: args.open, content: found.obj.content, reason: found.obj.reason } }
     }
     // ③ 开工总览（默认）+ keyword 匹配列表 + enhance 深度增强
-    const parts = []
-    const nec = await readJson(p(necessaryDir(), meta.session + '.json'))
-    parts.push('【必要记忆】' + (nec && nec.content ? nec.content : '（无）'))
     const myOwnerKey = (meta && meta.agent && String(meta.agent).indexOf('preset:') === 0) ? String(meta.agent) : (meta && meta.session) || ''
     const myAct = myOwnerKey ? await readAgentActive(myOwnerKey) : null
+    const parts = []
+    // v7：必要记忆已迁到智能体活跃 custom；旧目录 `必要/<sid>.json` 仅作兼容兜底
+    const nec = await readJson(p(necessaryDir(), meta.session + '.json'))
+    const necText = (nec && nec.content) ? String(nec.content) : ((myAct && myAct.obj && myAct.obj.custom) ? String(myAct.obj.custom) : '')
+    parts.push('【必要记忆】' + (necText || '（无）'))
+    const myKwTitles = []
     if (myAct && myAct.obj) {
       const o = myAct.obj
       const segs = ['智能体 ' + myOwnerKey]
-      // v7：custom + 关键词（refs 派生）+ works
-      if (o.custom && String(o.custom).trim()) segs.push('【自定义设定】' + String(o.custom).slice(0, 200))
+      // v7：关键词（refs 派生）+ works；custom 已在【必要记忆】显示，不重复
       if (Array.isArray(o.refs) && o.refs.length) {
         const seen = new Set()
-        const kwTitles = []
-        for (const r of o.refs) { if (r && r.title && !seen.has(r.title)) { seen.add(r.title); kwTitles.push(String(r.title)) } }
-        if (kwTitles.length) segs.push('【关键词】' + kwTitles.slice(0, 10).join('、'))
+        for (const r of o.refs) { if (r && r.title && !seen.has(r.title)) { seen.add(r.title); myKwTitles.push(String(r.title)) } }
+        if (myKwTitles.length) segs.push('【关键词】' + myKwTitles.slice(0, 10).join('、'))
       }
       const works = Array.isArray(o.works) ? o.works.slice(0, 3) : []
       if (works.length) segs.push('【会话工作】' + works.map(w => (w.sid ? '[' + String(w.sid).slice(-8) + '] ' : '') + String(w.text || '').slice(0, 100)).join('；'))
@@ -363,24 +410,29 @@ export function createQuery(core, deps) {
       parts.push('【当前活跃】（本智能体无活跃摘要）')
     }
     const idx = await readJson(activeIndexPath())
-    if (idx && ((idx.refs || []).length || (idx.agents || []).length)) {
+    const idxKw = (idx && Array.isArray(idx.refs)) ? idx.refs.filter(r => r && (r.kind === 'keyword' || r.kind === 'important' || r.kind === 'archive') && r.title).map(r => String(r.title)) : []
+    const myKwSet = new Set(myKwTitles.slice(0, 10))
+    const idxKwNew = idxKw.filter((x, i) => idxKw.indexOf(x) === i && !myKwSet.has(x)).slice(0, 10)
+    const idxAgents = (idx && Array.isArray(idx.agents)) ? idx.agents : []
+    if (idx && ((idx.refs || []).length || idxAgents.length)) {
       const lines = ['【活跃索引】']
       if ((idx.recentPeriods || []).length) lines.push('周期：' + idx.recentPeriods.map(r => r.split('/').pop()).join('、'))
+      // 关键词去重：本智能体当前活跃已列出的不再重复
+      if (idxKwNew.length) lines.push('其他关键词：' + idxKwNew.join('、'))
       if ((idx.refs || []).length) {
-        const kw = (idx.refs || []).filter(r => r.kind === 'keyword' || r.kind === 'important' || r.kind === 'archive').slice(0, 10)
-        if (kw.length) lines.push('关键词：' + kw.map(r => r.title).join('、'))
         const ev = (idx.refs || []).filter(r => r.kind === 'event').slice(0, 5)
         if (ev.length) lines.push('事件：' + ev.map(r => r.title).join('、'))
       }
-      if ((idx.agents || []).length) {
+      // 本智能体已在【当前活跃】展示，索引里只列其他智能体
+      if (idxAgents.length) {
         const agentLabels = []
-        for (const a of idx.agents.slice(0, 5)) {
-          const isSelf = a.agent === myOwnerKey
-          agentLabels.push(await presetOwnerLabel(a.agent) + (isSelf ? '（本智能体）' : '') + (a.summary ? '：' + a.summary.slice(0, 40) : ''))
+        for (const a of idxAgents.slice(0, 5)) {
+          if (a.agent === myOwnerKey) continue
+          agentLabels.push(await presetOwnerLabel(a.agent) + (a.summary ? '：' + a.summary.slice(0, 40) : ''))
         }
-        lines.push('智能体：' + agentLabels.join('；'))
+        if (agentLabels.length) lines.push('其他智能体：' + agentLabels.join('；'))
       }
-      parts.push(lines.join('\n'))
+      if (lines.length > 1) parts.push(lines.join('\n'))
     } else {
       parts.push('【活跃索引】（无，可在产生记忆后查看）')
     }
@@ -389,7 +441,7 @@ export function createQuery(core, deps) {
     const evs = []
     // v5 定向扫描：按 年/月 目录从新到旧翻，取最近 n 条事件（避免全量递归扫全部日期）
     const now = new Date()
-    const scanMonths = Math.max(1, Number(cfg().indexScore && cfg().indexScore.scanMonths) || 3)
+    const scanMonths = eventScanMonthsOf(cfg())
     for (let i = 0; i < scanMonths && evs.length < n; i++) {
       const d = new Date(now.getFullYear(), now.getMonth() - i, 1)
       const ym = String(d.getFullYear()) + '/' + pad(d.getMonth() + 1)
@@ -431,7 +483,20 @@ export function createQuery(core, deps) {
     }
     let titles = []
     if (args.keyword) {
-      const hits = await searchAllMemories(args.keyword, false, queryOwnerOf(meta, args))
+      const expOwner = queryOwnerOf(meta, args)
+      const hits = await searchAllMemories(args.keyword, false, expOwner)
+      // v7 曝光观测（只记不评分）：命中前 10 条更新 lastSeenAt / exposureCount（按天去重），不参与强度与闲置判定
+      try {
+        const today = nowIso().slice(0, 10)
+        for (const h of hits.slice(0, 10)) {
+          const f = await findKeyword(h.title, expOwner)
+          if (!f || !f.obj) continue
+          const o = f.obj
+          o.lastSeenAt = nowIso()
+          if (o.lastExposureDay !== today) { o.lastExposureDay = today; o.exposureCount = (Number(o.exposureCount) || 0) + 1 }
+          await writeJson(f.path, o)
+        }
+      } catch (eExp) {}
       titles = hits.map(h => h.title)
       const zones = hits.map(h => h.zone)
       parts.push('【记忆匹配标题】' + (titles.length ? titles.map((t, i) => t + (zones[i] === 'period' ? '（周期）' : '')).join('；') : '（无）'))
@@ -453,9 +518,9 @@ export function createQuery(core, deps) {
     const baseText = parts.join('\n\n')
     if (args.enhance) {
       const enhanced = await deepQueryEnhance(meta, baseText, titles)
-      return { ok: true, text: enhanced.text, data: { necessary: (nec && nec.content) || '', recent: top.map(o => ({ title: o.title, createdAt: o.createdAt })), titles } }
+      return { ok: true, text: enhanced.text, data: { necessary: necText || '', recent: top.map(o => ({ title: o.title, createdAt: o.createdAt })), titles } }
     }
-    return { ok: true, text: baseText, data: { necessary: (nec && nec.content) || '', recent: top.map(o => ({ title: o.title, createdAt: o.createdAt })), titles } }
+    return { ok: true, text: baseText, data: { necessary: necText || '', recent: top.map(o => ({ title: o.title, createdAt: o.createdAt })), titles } }
   }
   // 3. 往时回忆
   async function memCmdRecallPast(args, meta) {
