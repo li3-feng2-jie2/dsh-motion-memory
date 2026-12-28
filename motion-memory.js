@@ -120,7 +120,7 @@ import { selectCandidateTurns, buildSelectPrompt, parseSelectReply, mergeSelectM
 // 第三批：computePlan（dryRun 与真写入共用同一链路）+ renderText/measureRender（检查点正文渲染）
 import { runDryRun, computePlan, measureRender, compressNoticeLines } from './motion-memory-modules/compress-plan.mjs'
 // 压缩后端补丁（第三批）：给引擎实例装 compactRegion + summarize（依赖注入，便于单测）
-import { installDigestBackend, installRuleBackend, surfaceNodesOf, findCompactionEngine, agentSidOf, compactWithFallback, firstCompactableIndex } from './motion-memory-modules/compress-backend.mjs'
+import { installDigestBackend, installRuleBackend, surfaceNodesOf, findCompactionEngine, findCompactionEngines, agentSidOf, compactWithFallback, firstCompactableIndex } from './motion-memory-modules/compress-backend.mjs'
 // 上下文授权/规则/提醒纯逻辑（v0.7）：模型授权判定、规则归一化、提醒状态推进
 import {
   CONTEXT_REMIND_MIN_WINDOW,
@@ -1570,6 +1570,9 @@ export function apply(ctx) {
   //   标记/证据读取失败、状态不确定 → 静默（不注入不剔除，防污染上下文与错误执行）。
   const overviewGenSeen = new Map()  // sid → 最近一次已检查/写入的表面替换代数（重启后由标记里的 gen 兜底）
   ctx.on('agent/pre-step', async ({ agent, messages, signal, modelSelection }, next) => {
+    // 压缩后端补装（0.3.0-rc.x：compaction 实例按 preset 隔离、可能懒挂载）：
+    // 必须在 next() 之前，保证 compaction-basic 的 pressure 钩子本轮就能用上补丁。
+    ensureCompressBackendFresh()
     const decision = await next()
     if (decision.kind === 'reject') return decision
     try {
@@ -2826,8 +2829,11 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
       '引擎 ' + (function () {
         try {
           const f = findCompactionEngine(ctx)
-          if (!f.engine) return '未找到（已 provide：' + ((f.names || []).slice(0, 10).join(', ') || '无') + '）'
-          return '已找到（' + f.via + '）' + (f.engine.__mmDigestBackend === true ? '，已接管' : '，未接管（执行时自动装）')
+          const all = findCompactionEngines(ctx).engines
+          if (!all.length) return '未找到（已 provide：' + ((f.names || []).slice(0, 10).join(', ') || '无') + '）'
+          const done = all.filter(it => it.engine && it.engine.__mmDigestBackend === true).length
+          return '已找到 ' + all.length + ' 个实例（首个 ' + f.via + '），已接管 ' + done + '/' + all.length
+            + (done === all.length ? '' : '（未接管的执行时自动装）')
         } catch (e) { return '解析失败：' + String((e && e.message) || e) }
       })(),
       '用法：/mmcompact（执行）｜ plan＝只预演 ｜ status＝看配置 ｜ commit 同执行',
@@ -3577,14 +3583,24 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
         compressEngine() {
           try {
             const f = findCompactionEngine(ctx)
+            const all = findCompactionEngines(ctx).engines
+            const list = all.map(it => ({
+              via: it.via,
+              patched: !!(it.engine && it.engine.__mmDigestBackend === true),
+              rule: !!(it.engine && it.engine.__mmRuleBackend === true),
+            }))
+            const done = list.filter(x => x.patched).length
             return {
-              ok: !!f.engine,
+              ok: list.length > 0,
+              count: list.length,
+              patchedCount: done,
+              patched: list.length > 0 && done === list.length,
               via: f.via,
-              patched: !!(f.engine && f.engine.__mmDigestBackend === true),
               names: (f.names || []).slice(0, 16),
+              engines: list,
             }
           } catch (e) {
-            return { ok: false, via: '', patched: false, names: [], error: String((e && e.message) || e) }
+            return { ok: false, count: 0, patchedCount: 0, patched: false, via: '', names: [], engines: [], error: String((e && e.message) || e) }
           }
         },
     async updateApply() {
@@ -3915,16 +3931,17 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
     const digestWanted = force
       || String(c.backend || '') === 'digest'
       || rows.some(r => r && String(r.backend || '') === 'digest')
-    // desktop 的 preset 把 compaction 放在 isolate group 里，root 的 ctx.get 拿不到 ——
-    // findCompactionEngine 会沿 registry 的 fiber.provisions 跨 scope 捞。
-    const found = findCompactionEngine(ctx)
-    if (!found.engine) {
+    // 0.3.0-rc.x：compaction 引擎按 preset 隔离（dsh-base 的实例被 web-app 配置禁用，
+    // 每个 preset 的 cordis 组各建一个 BasicCompactionEngine），registry 里通常同时存在多个
+    // 实例。必须给「全部实例」装补丁；只装第一个会让其他 preset 的会话继续走原生摘要。
+    const all = findCompactionEngines(ctx)
+    if (!all.engines.length) {
       // 只有确实需要装补丁时才警告；默认 native 且未启用时找不到引擎不吵
       if (force || (c.enabled === true && digestWanted)) {
         try {
           if (ctx.logger && typeof ctx.logger.warn === 'function') {
             ctx.logger.warn('motion-memory: compaction 服务未找到（已 provide：'
-              + (found.names.length ? found.names.join(', ') : '无') + '）')
+              + (all.names.length ? all.names.join(', ') : '无') + '）')
           }
         } catch (e) {}
       }
@@ -3933,51 +3950,85 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
     // 规则触发与 digest 后端无关：即使 backend=native 也要装规则补丁（只接管普通
     // pressure 自动压缩的阈值；context-overflow 兜底 / 模型切换路径保持 DSH 原生）。
     // 规则在每次调用时从 cfg() 现读，设置页改规则后无需重装。
-    try {
-      installRuleBackend({
-        engine: found.engine,
-        logger: ctx.logger,
-        isEnabled: () => {
-          const cc = (cfg() && cfg().compress) || {}
-          return cc.enabled !== false
-        },
-        getRules: () => {
-          const cc = (cfg() && cfg().compress) || {}
-          return cc.rules
-        },
-      })
-    } catch (e) {
+    for (const item of all.engines) {
       try {
-        if (ctx.logger && typeof ctx.logger.warn === 'function') {
-          ctx.logger.warn('motion-memory: installRuleBackend failed: ' + String((e && e.message) || e))
-        }
-      } catch (e2) {}
+        installRuleBackend({
+          engine: item.engine,
+          logger: ctx.logger,
+          isEnabled: () => {
+            const cc = (cfg() && cfg().compress) || {}
+            return cc.enabled !== false
+          },
+          getRules: () => {
+            const cc = (cfg() && cfg().compress) || {}
+            return cc.rules
+          },
+        })
+      } catch (e) {
+        try {
+          if (ctx.logger && typeof ctx.logger.warn === 'function') {
+            ctx.logger.warn('motion-memory: installRuleBackend failed (' + item.via + '): ' + String((e && e.message) || e))
+          }
+        } catch (e2) {}
+      }
     }
     // force：命令入口自己已经校验过 params.enabled / backend，这里不再用全局配置反驳
     if (!force && (c.enabled !== true || !digestWanted)) return false
     // 幂等由 installDigestBackend 里的 engine.__mmDigestBackend 负责（套娃 patch 会无限递归）
-    return installDigestBackend({
-      engine: found.engine,
-      logger: ctx.logger,
-      readSessionEvents,
-      readTurnMarks,
-      langTokens: () => (adminCfg() && adminCfg().langTokens) || null,
-      marksFor: (agent) => {
-        const once = peekOnce(agentSidOf(agent))
-        return once && (once.marks instanceof Map) ? once.marks : null
-      },
-      paramsFor: (agent) => {
-        let provider = ''
-        let model = ''
+    let digestOk = 0
+    for (const item of all.engines) {
+      try {
+        const ok = installDigestBackend({
+          engine: item.engine,
+          logger: ctx.logger,
+          readSessionEvents,
+          readTurnMarks,
+          langTokens: () => (adminCfg() && adminCfg().langTokens) || null,
+          marksFor: (agent) => {
+            const once = peekOnce(agentSidOf(agent))
+            return once && (once.marks instanceof Map) ? once.marks : null
+          },
+          paramsFor: (agent) => {
+            let provider = ''
+            let model = ''
+            try {
+              provider = String((agent && agent.options && agent.options.provider) || '')
+              model = String((agent && agent.options && agent.options.model) || '')
+            } catch (e) {}
+            const base = compressParams({ provider, model })
+            const once = peekOnce(agentSidOf(agent))
+            return once && once.params ? Object.assign({}, base, once.params) : base
+          },
+        })
+        if (ok) digestOk += 1
+      } catch (e) {
         try {
-          provider = String((agent && agent.options && agent.options.provider) || '')
-          model = String((agent && agent.options && agent.options.model) || '')
-        } catch (e) {}
-        const base = compressParams({ provider, model })
-        const once = peekOnce(agentSidOf(agent))
-        return once && once.params ? Object.assign({}, base, once.params) : base
-      },
-    })
+          if (ctx.logger && typeof ctx.logger.warn === 'function') {
+            ctx.logger.warn('motion-memory: installDigestBackend failed (' + item.via + '): ' + String((e && e.message) || e))
+          }
+        } catch (e2) {}
+      }
+    }
+    return digestOk > 0
+  }
+
+  // 0.3.0-rc.x：preset 可能懒挂载（新 preset 的 compaction 实例在插件启动后才创建）。
+  // pre-step（在 next() 之前）节流重扫 registry，给新实例补装；已装实例走幂等快速返回。
+  var lastCompressBackendScan = 0
+  function ensureCompressBackendFresh() {
+    const now = Date.now()
+    if (now - lastCompressBackendScan < 2000) return
+    lastCompressBackendScan = now
+    try {
+      if (!findCompactionEngines(ctx).engines.length) return
+      installCompressBackend(ctx)
+    } catch (e) {
+      try {
+        if (ctx.logger && typeof ctx.logger.warn === 'function') {
+          ctx.logger.warn('motion-memory: installCompressBackend failed: ' + String((e && e.message) || e))
+        }
+      } catch (e2) {}
+    }
   }
 
   ready()

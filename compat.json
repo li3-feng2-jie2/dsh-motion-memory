@@ -1,6 +1,6 @@
 {
-  "updated": "2026-12-25",
-  "current": "0.7.0",
+  "updated": "2026-12-28",
+  "current": "0.7.1",
   "policy": "判定口径（v0.6.0 起）：以**接口自检**为主、版本号为辅。插件启动/查询状态时会探测自己依赖的接口（tools.register、tools.schemas 或 tools.getAll、ctx.effect、session 事件读取、compaction 引擎、workspaceChanges）——必需项全在位即判「接口自检通过（可运行）」，不再要求版本号精确命中 stable，也不要求跟着升到最新。iface=接口世代（接口面的代际）：同世代的不同子版本只作提示，不阻挡使用与更新。stable=曾经逐条复核过的组合（仅作回退参考）；maybe=同子版本族内的其他版本。只有自检缺必需项、或 iface 世代不同时，才判为不可用并给出缺失清单。",
   "iface": {
     "0.1.7-rc.2": "dsh4",
@@ -18,11 +18,19 @@
     "0.2.2": "dsh4",
     "0.3.0-rc.1": "dsh5",
     "0.3.0-rc.2": "dsh5",
+    "0.4.0-rc.1": "dsh5",
     "0.3.0-rc.4": "dsh5",
     "0.3.0-rc.5": "dsh5",
     "0.3.0": "dsh5"
   },
   "entries": [
+    {
+      "plugin": "0.7.1",
+      "stable": ["0.4.0-rc.1"],
+      "maybe": ["0.3.0-rc.5","0.3.0-rc.4","0.3.0-rc.2","0.3.0-rc.1","0.3.0","0.2.2","0.2.2-rc.5","0.2.1","0.2.1-rc.5","0.2.0"],
+      "iface": "dsh5",
+      "note": "适配 DSH 0.4.0-rc.1（桌面版）+ 压缩实例全接管：① Workspace.path 移除（workspace 存储 v3），工作区/配置/记忆根目录回退改读 workspaceRegistry.environments.mainDirectory(defaultEnvironmentId)；② settings 服务改为 SettingsForms（无 get），默认模型改问 agentDefaultModel.currentSelection()、llm-pi-ai 模型目录改读 configEditor.configuration()，保留 0.3.x settings.get 兼容；③ 压缩规则 auto 档按 minSummaryTokens 校验钳制 thresholdRatio/headroomTokens；压缩后端接管全部 preset 的 compaction 实例并在 pre-step 补装懒挂载实例；复核 0.4.0-rc.1 会话日志 v4、slots、connection RPC、approval（open turn 内）接口。"
+    },
     {
       "plugin": "0.7.0",
       "stable": ["0.3.0-rc.5"],

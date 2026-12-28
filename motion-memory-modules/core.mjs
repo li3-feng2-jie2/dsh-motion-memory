@@ -171,6 +171,19 @@ export function createCore(ctx) {
   // ── paths（默认根目录 = 会话工作区 .cache/运动记忆）─────────────────────
   function normWs(ws) { return String(ws || '').replace(/\\/g, '/').replace(/\/+$/, '') }
   function baseWs() { return normWs(state.sessionCwd || (sandboxPolicy && sandboxPolicy.workspaceRoot)) }
+  // 工作区主目录：0.3.x 是 Workspace.path；0.4.0 起 Workspace.path 移除（存储升 v3，
+  // 目录移到默认环境），改问 workspaceRegistry.environments.mainDirectory(defaultEnvironmentId)。
+  function wsMainPathOf(wsReg, w) {
+    if (!w) return ''
+    if (w.path) return w.path
+    try {
+      const env = wsReg && wsReg.environments
+      if (env && typeof env.mainDirectory === 'function' && w.defaultEnvironmentId) {
+        return env.mainDirectory(w.defaultEnvironmentId) || ''
+      }
+    } catch (e) {}
+    return ''
+  }
   function defaultRootFrom(ws) { return normWs(ws) + '/.cache/运动记忆' }
   function p() {
     const out = []
@@ -231,7 +244,7 @@ export function createCore(ctx) {
     try {
       const wsReg = ctx.get('workspaceRegistry')
       if (wsReg && typeof wsReg.list === 'function') {
-        for (const w of wsReg.list()) { if (w && w.path) add(w.path) }
+        for (const w of wsReg.list()) { const wp = wsMainPathOf(wsReg, w); if (wp) add(wp) }
       }
     } catch (e) {}
     const home = dshHome()
@@ -308,7 +321,7 @@ export function createCore(ctx) {
       const ws = ctx.get('workspaceRegistry')
       if (ws) {
         const list = ws.list()
-        if (list && list.length && list[0] && list[0].path) return list[0].path
+        if (list && list.length && list[0]) { const wp = wsMainPathOf(ws, list[0]); if (wp) return wp }
       }
     } catch (e) {}
     return undefined

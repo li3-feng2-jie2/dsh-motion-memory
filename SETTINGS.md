@@ -231,7 +231,7 @@
 
 > **默认 `backend=native`（走 DSH 自带摘要）；要让本插件的轮次方案生效，必须把后端切到 `digest`。**
 
-> **占用率自动压缩是谁做的**：DSH 在**每一步之前**用 `tokenMeter` 量一次会话占用，达到模型窗口的 `thresholdRatio`（`dsh-super-code` 的 budgets，默认 `0.8`，保留尾部 `retainRatio` 默认 `0.16`）就调压缩引擎的 `compactRegion`。本插件接管了引擎的 `compactRegion` 与 `summarize`，所以 `backend=digest` 时**那次自动压缩的产物就是本插件的轮次摘录**，不需要额外开关；配置里的 `autoTrigger` 只是同值预留项，当前不参与判断（要改比例请调 DSH 侧的 `thresholdRatio`）。
+> **占用率自动压缩是谁做的**：DSH 在**每一步之前**用 `tokenMeter` 量一次会话占用，达到模型窗口的 `thresholdRatio`（`dsh-super-code` 的 budgets，默认 `0.8`，保留尾部 `retainRatio` 默认 `0.16`）就调压缩引擎的 `compactRegion`。本插件接管了引擎的 `compactRegion` / `compactIfNeeded` / `summarize`（**0.3.0 起每个 preset 各有一个隔离的 compaction 实例，插件会找出全部实例逐个接管，并在每个 pre-step 节流补装新挂载 preset 的实例**），所以 `backend=digest` 时**那次自动压缩的产物就是本插件的轮次摘录**，不需要额外开关；配置里的 `autoTrigger` 只是同值预留项，当前不参与判断（要改比例请调 DSH 侧的 `thresholdRatio`）。
 
 | 配置项 | 默认 | 说明 |
 |---|---|---|

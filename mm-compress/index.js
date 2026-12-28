@@ -235,6 +235,37 @@ function sanitizePrefs(input) {
 export function apply(ctx) {
   const state = { modelsCache: null }
 
+  // 读 settings 命名空间：0.3.x 用 settings.get(ns)；0.4.0 换成 SettingsForms（无 get），
+  // 默认模型改问 agentDefaultModel.currentSelection()，llm-pi-ai 改读 configEditor.configuration()。
+  function settingsNsVal(ns) {
+    try {
+      const svc = ctx.get('settings')
+      if (svc && typeof svc.get === 'function') {
+        const v = svc.get(ns)
+        if (v !== undefined) return v
+      }
+    } catch (e) {}
+    try {
+      if (ns === 'agent-default-model') {
+        const adm = ctx.get('agentDefaultModel')
+        const sel = adm && typeof adm.currentSelection === 'function' ? adm.currentSelection() : null
+        if (sel && sel.provider) return { provider: sel.provider, model: sel.model || '' }
+      }
+      if (ns === 'llm-pi-ai') {
+        const ce = ctx.get('configEditor')
+        if (ce && typeof ce.configuration === 'function') {
+          for (const row of ce.configuration() || []) {
+            const entry = row && row.entry
+            const id = entry && ((entry.options && entry.options.id) || entry.id)
+            if (id !== 'llm-pi-ai') continue
+            return Object.assign({}, row.inherited || {}, row.override || {})
+          }
+        }
+      }
+    } catch (e) {}
+    return undefined
+  }
+
   function dshHome() {
     const h = String(process.env.DSH_HOME || '').replace(/\\/g, '/')
     if (h) return h
@@ -309,15 +340,12 @@ export function apply(ctx) {
     let defaultProvider = ''
     let defaultModel = ''
     try {
-      const settingsSvc = ctx.get('settings')
-      if (settingsSvc && settingsSvc.get) {
-        const val = settingsSvc.get('agent-default-model')
-        if (val && val.provider) {
-          defaultProvider = String(val.provider)
-          defaultModel = String(val.model || '')
-          out.defaultModel = defaultProvider + '/' + defaultModel
-          out.current = { provider: defaultProvider, model: defaultModel }
-        }
+      const val = settingsNsVal('agent-default-model')
+      if (val && val.provider) {
+        defaultProvider = String(val.provider)
+        defaultModel = String(val.model || '')
+        out.defaultModel = defaultProvider + '/' + defaultModel
+        out.current = { provider: defaultProvider, model: defaultModel }
       }
     } catch (e) { out.settingsErr = String((e && e.message) || e) }
     try {
@@ -341,8 +369,7 @@ export function apply(ctx) {
           let models = []
           let cfgModels = null
           try {
-            const settingsSvc2 = ctx.get('settings')
-            const lpi = settingsSvc2 && settingsSvc2.get ? settingsSvc2.get('llm-pi-ai') : null
+            const lpi = settingsNsVal('llm-pi-ai')
             const pr = lpi && lpi.providers ? lpi.providers[provider] : null
             if (pr && Array.isArray(pr.models)) {
               cfgModels = pr.models.map(m => (typeof m === 'string' ? m : (m && (m.id || m.model)))).filter(Boolean)

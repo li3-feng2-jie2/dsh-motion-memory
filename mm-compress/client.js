@@ -827,12 +827,12 @@ window.__ModuleLoader__.load({
               },
             }), '仅过滤整段就是「完成/搞定/done」这类短回复的 closing（带去噪线）；长汇报一律保留。'),
           ),
-          Section('⑩ 压缩引擎与最近记录（只读）', '「压缩引擎」是 compaction 服务的接管状态：desktop 的 preset 用隔离作用域放 compaction，插件靠 registry 跨作用域解析；显示「未找到」时压缩一定失败。「已接管」＝写入会走本插件的逐轮摘录。'
+          Section('⑩ 压缩引擎与最近记录（只读）', '「压缩引擎」是 compaction 服务的接管状态：每个 preset 各有一个独立 compaction 实例（0.3.0 起 preset 的 isolate 组各建一份），插件靠 registry 跨作用域找到全部实例并逐个接管（启动时 + 每步节流补装新挂载的 preset）；显示「未找到」时压缩一定失败。「已接管 N/M 个实例」＝已接管数/实例总数；「已接管」＝写入会走本插件的逐轮摘录。'
             + '下面是最近一次真写入的记录（落在「记忆根/.cache/压缩记录/YYYY/MM/」）；完整记录在记忆页「轮次总结」里按轮次调阅。',
             React.createElement('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap' } },
               [['压缩引擎', diag && diag.engine
                 ? (diag.engine.ok
-                  ? (diag.engine.patched ? '已接管' : '找到未接管')
+                  ? (diag.engine.count > 1 ? ('已接管 ' + (diag.engine.patchedCount || 0) + '/' + diag.engine.count + ' 个实例') : (diag.engine.patched ? '已接管' : '找到未接管'))
                   : '未找到')
                 : null],
                ['已压缩次数', diag ? diag.compactCount : null],

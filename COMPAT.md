@@ -22,6 +22,7 @@
 
 | 插件版本 | 曾经逐条复核过（stable） | 同族其他版本（maybe） |
 |---|---|---|
+| **v0.7.1** | **DSH 0.4.0-rc.1**（桌面版） | DSH 0.3.0-rc.5、DSH 0.3.0-rc.4、DSH 0.3.0-rc.2、DSH 0.3.0-rc.1、DSH 0.3.0、其他 0.2.2-* / 0.2.1-* / 0.2.0-* |
 | **v0.7.0** | **DSH 0.3.0-rc.5**（桌面版；接口面同 0.3.0 系列，跨会话记忆重整 + 设置页清理） | DSH 0.3.0-rc.4、DSH 0.3.0-rc.2、DSH 0.3.0-rc.1、DSH 0.3.0、其他 0.2.2-* / 0.2.1-* / 0.2.0-* |
 | **v0.6.6** | **DSH 0.3.0-rc.2**（桌面版，工具配对校验修正） | DSH 0.3.0-rc.1、DSH 0.3.0、其他 0.2.2-* / 0.2.1-* / 0.2.0-* |
 | **v0.6.5** | **DSH 0.3.0-rc.2**（桌面版，`surfaceOp` 字段变更修复 + 压缩授权/提醒） | DSH 0.3.0-rc.1、DSH 0.3.0、其他 0.2.2-* / 0.2.1-* / 0.2.0-* |
@@ -37,7 +38,8 @@
 
 **关于 DSH 0.1.7 / 0.2.0 系列**：v0.5.0 起发布面已包含 0.1.7 适配层（`defineTool` / `createUserMessage` 改本地实现、`tools.register` 包进 `ctx.effect`），并把插件行名改为「**主行包根裸包名 + 包内子包相对路径**」；v0.5.1 在 **DSH 0.2.0-rc.2** 上逐项实测通过（`memory` / `memory_query` / `memory_add` 可用、界面半正常进客户端插件表、设置页「运动记忆」与会话「用户画像」页签可见）。
 
-- **DSH 0.3.0-rc.5**：v0.7.0 的当前基准（桌面版）。接口面与 0.3.0 系列一致（dsh5），本插件未新增 DSH 接口依赖；rc.4 为升级前实测点。
+- **DSH 0.4.0-rc.1**：v0.7.1 基准（桌面版，cordis 4.2→4.3）。核对结果：compaction 引擎的 `compactIfNeeded` / `compactRegion` / `compactNow` / `summarize` 签名、`engine.config` 可写性、`SummaryResult` 无标记分支、preset 隔离多实例结构、`session/event`、`agent/pre-step`（仍带 turn/step）、`agent-preset/selected`、会话日志 v4 格式、工具/命令注册、`connection.rpc.handle` 与响应协议、客户端 slots（`settings.section` / `conversation.view` / `conversation.chat.assistant-actions`）均兼容。变化三处：① `Workspace.path` 移除，改读 `workspaceRegistry.environments.mainDirectory(ws.defaultEnvironmentId)`；② `settings` 服务改 SettingsForms（无 `get`），默认模型改 `agentDefaultModel.currentSelection()`、`llm-pi-ai` 模型目录改 `configEditor.configuration()`；③ 压缩阈值默认 0.8/65536 → 0.9/32768 且不再扣输出上限，并新增 `minSummaryTokens` 校验（插件 auto 档按窗口钳制）。另 `approval.request` 要求必须在 open turn 内（插件三处调用均在工具内）。
+- **DSH 0.3.0-rc.5**：v0.7.0 的基准（桌面版）。接口面与 0.3.0 系列一致（dsh5），本插件未新增 DSH 接口依赖；rc.4 为升级前实测点。
 - **DSH 0.3.0-rc.2**：v0.6.5 的实测基准（桌面版）。关键变化：tool-result pruner 落盘的 `surfaceOp` 从 `{op:'replace', start, end}` 改成 `{op:'replace', startSeq, endSeq}`；只认旧字段时本地重建的会话表面漏删旧区间（表现为 `compactRegion` 报 `tool/result ... has no matching tool-call`、手动压缩被 5 条校验拦住；自动压缩走引擎不受影响）。v0.6.5 两种字段都识别；
 - **DSH 0.3.0-rc.1**：v0.6.4 的实测基准（桌面版）。0.3.0 的关键变化：`webserver` 的激活晚于插件 `apply`，界面半必须在 `inject` 里声明 `webServer`，否则 RPC 通道注册报 `RPC channels require a WebServer`（现象：设置页/记忆/画像/压缩四处页面全空）；通道统一走 `ctx.connection.rpc.handle(channel, handler)`，`tools.schemas` 换 `tools.getAll`，`connection.requestRejection` 换 `admit`，`dshHomePath` 换 `profileContext`。已用 `.mmtest/check-rpc.mjs` 端到端验证（无 cookie 401、带 cookie 200、config 与 profile-read 正常）；
 - **DSH 0.2.2-rc.5**：上一代桌面版（`D:\桌面版dsh\resources\runtime\primary-runtime\runtime.json` 的 `desktopVersion`）。已登记进 `compat.json` 的 `iface`（`dsh4`，与 0.2.1 同世代），判定走「接口自检 / 同世代」，不再要求逐条复核；

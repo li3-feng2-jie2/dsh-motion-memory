@@ -53,10 +53,23 @@ export function agentSidOf(agent) {
  * @param {object} ctx 插件上下文
  * @returns {{engine:object|null, via:string, names:string[]}} names = 扫到的服务名（诊断用）
  */
-export function findCompactionEngine(ctx) {
+/**
+ * 找到**全部** compaction 引擎实例。
+ *
+ * ⚠ 0.3.0 起的真实结构：`dsh-base` 的 compaction-basic 被 `web-app` 配置 disable，
+ * 每个 preset 的 cordis 组里各有一份独立实例（`isolate: {compaction: true}` 的 group →
+ * 每个 preset 一个 BasicCompactionEngine）。registry 里通常同时有多个 `compaction` provision；
+ * 只 patch 第一个会让其他 preset 的会话仍走原生摘要（自动压力压缩接管失效）。
+ * 另外 preset 可能是懒挂载的，调用方应在 pre-step 节流重扫，给新实例补装。
+ *
+ * @returns {{engines: Array<{engine:object, via:string, fiber:string}>, names:string[]}}
+ */
+export function findCompactionEngines(ctx) {
   const names = []
+  const engines = []
+  const seen = new Set()
   // 形状校验：除了有这两个方法，还要看参数个数 —— 真引擎是
-  // compactRegion(start, end, agent, signal) / summarize(input, agent, abort)，
+  // compactRegion(start, end, agent, signal) / summarize(input, agent, signal)，
   // 而某些 Proxy 桩或占位对象上任何属性都是函数，靠 length 把它们挡掉。
   const probe = (v) => {
     try {
@@ -67,34 +80,51 @@ export function findCompactionEngine(ctx) {
         && Number(v.summarize.length) >= 1
     } catch (e) { return false }
   }
-  const push = (n) => { if (n && names.indexOf(n) < 0) names.push(n) }
+  const pushName = (n) => { if (n && names.indexOf(n) < 0) names.push(n) }
+  const add = (v, via, fiberName) => {
+    if (!probe(v) || seen.has(v)) return false
+    seen.add(v)
+    engines.push({ engine: v, via, fiber: String(fiberName || '') })
+    return true
+  }
 
   // ① 同 scope（web profile / 未 isolate 的情况）
-  try { const e = ctx.get('compaction'); if (probe(e)) return { engine: e, via: 'ctx.get', names } } catch (e) {}
+  try { add(ctx.get('compaction'), 'ctx.get', '') } catch (e) {}
   // ② 放宽 fiber 状态（strict=false：只要求 provide 过，不要求当时 active）
   try {
     const e = ctx.reflect && typeof ctx.reflect.get === 'function' ? ctx.reflect.get('compaction', false) : null
-    if (probe(e)) return { engine: e, via: 'ctx.reflect.get', names }
+    add(e, 'ctx.reflect.get', '')
   } catch (e) {}
-
-  // ③ 跨 isolate scope：遍历 registry → runtime.fibers → fiber.provisions
+  // ③ 跨 isolate scope：遍历 registry → runtime.fibers → fiber.provisions，全部收集
   try {
     const reg = ctx.registry
     const runtimes = reg && typeof reg.values === 'function' ? [...reg.values()] : []
     for (const rt of runtimes) {
-      for (const fiber of (rt && rt.fibers) || []) {
-        const provs = (fiber && fiber.provisions) || []
+      let fibers = []
+      try { fibers = rt && rt.fibers ? [...rt.fibers] : [] } catch (e) { fibers = [] }
+      for (const fiber of fibers) {
+        let provs = []
+        try { provs = (fiber && fiber.provisions && fiber.provisions[Symbol.iterator]) ? [...fiber.provisions] : [] } catch (e) { provs = [] }
+        const fname = String((fiber && fiber.runtime && fiber.runtime.name) || (fiber && fiber.name) || (rt && rt.name) || '?')
         for (const p of provs) {
           if (!p || !p.name) continue
-          push(p.name)
-          if (p.name === 'compaction' && probe(p.value)) {
-            return { engine: p.value, via: 'registry:' + String((fiber && fiber.name) || '?'), names }
-          }
+          pushName(p.name)
+          if (p.name === 'compaction') add(p.value, 'registry:' + fname, fname)
         }
       }
     }
   } catch (e) {}
-  return { engine: null, via: '', names }
+  return { engines, names }
+}
+
+/**
+ * 兼容旧调用：返回第一个匹配的引擎（诊断 / 命令入口用），count 为实例总数。
+ * @returns {{engine:object|null, via:string, names:string[], count:number}}
+ */
+export function findCompactionEngine(ctx) {
+  const all = findCompactionEngines(ctx)
+  const first = all.engines[0] || null
+  return { engine: first ? first.engine : null, via: first ? first.via : '', names: all.names, count: all.engines.length }
 }
 
 /**
@@ -390,13 +420,54 @@ export function installRuleBackend(options) {
     // 防止用户把 auto 档设得比 DSH 的尾部保留比例还低时直接抛配置错误。
     const retainRatio = Number(engineCfg.retainRatio)
     const minRatio = Number.isFinite(retainRatio) ? Math.min(0.99, Math.max(0.02, retainRatio + 0.01)) : 0.02
-    const ratio = Math.min(0.99, Math.max(pct / 100, minRatio))
-    if (Math.abs(ratio - engineCfg.thresholdRatio) < 1e-9) return origCompactIfNeeded(agent, trigger, signal)
+    let ratio = Math.min(0.99, Math.max(pct / 100, minRatio))
+    // DSH 0.4.0-alpha.1+：compaction-basic 新增 minSummaryTokens 校验 —— 触发阈值必须给摘要请求
+    // 留出 minSummaryTokens 输出（fittedOutputCap >= mins），否则首次请求后每个 step 记录
+    // `step compaction failed` 并跳过自动压缩。默认 headroom 32768 时恒安全；仅当引擎配置的
+    // headroomTokens 小于所需余量（默认 mins=16384 → 需 21846）时，按窗口钳低 ratio 并抬 headroom。
+    let headroomOverride
+    if (engineCfg.minSummaryTokens !== undefined) {
+      try {
+        const mins = Number(engineCfg.minSummaryTokens) > 0
+          ? Number(engineCfg.minSummaryTokens)
+          : Math.min(16384, Number(engineCfg.maxTokens) || 65536)
+        // 与 compaction-basic output-cap.inputBudget 同式：room - min(32768, room/4) >= mins
+        const roomMin = mins <= 3 * 32768 ? Math.ceil(mins * 4 / 3) : mins + 32768
+        const headroomCfg = Number.isFinite(Number(engineCfg.headroomTokens)) ? Number(engineCfg.headroomTokens) : 32768
+        if (headroomCfg < roomMin) {
+          let W = 0
+          try {
+            const llmSvc = (engine.ctx && (engine.ctx.llm || (typeof engine.ctx.get === 'function' ? engine.ctx.get('llm') : null))) || null
+            const hdr = agent && agent.session && typeof agent.session.requestHeader === 'function'
+              ? agent.session.requestHeader() : null
+            const hc = hdr && hdr.config
+            if (llmSvc && hc && typeof llmSvc.resolveModelInfo === 'function') {
+              const info = await llmSvc.resolveModelInfo(hc.provider, hc.model, signal)
+              W = Number(info && info.context && info.context.contextWindow) || 0
+            }
+          } catch (e) { W = 0 }
+          if (W > roomMin) {
+            const cap = Math.max(0.01, (W - roomMin) / W)
+            if (ratio > cap) ratio = cap
+            headroomOverride = roomMin
+            warn('motion-memory: auto threshold clamped for minSummaryTokens (ratio=' + ratio.toFixed(4) + ', headroomTokens=' + roomMin + ')')
+          } else {
+            warn('motion-memory: headroomTokens (' + headroomCfg + ') is below the minSummaryTokens room (' + roomMin + '); automatic compaction may be rejected by DSH config validation')
+          }
+        }
+      } catch (e) {}
+    }
+    const needOverride = Math.abs(ratio - engineCfg.thresholdRatio) > 1e-9 || headroomOverride !== undefined
+    if (!needOverride) return origCompactIfNeeded(agent, trigger, signal)
 
     let pendingPromise
     const prevConfig = engine.config
     try {
-      engine.config = Object.freeze({ ...engineCfg, thresholdRatio: ratio })
+      engine.config = Object.freeze({
+        ...engineCfg,
+        thresholdRatio: ratio,
+        ...(headroomOverride !== undefined ? { headroomTokens: headroomOverride } : {}),
+      })
     } catch (e) {
       // 引擎实例不让改 config → 不猜，沿用原生阈值
       warn('motion-memory: cannot override engine.config for rule threshold; using native threshold')

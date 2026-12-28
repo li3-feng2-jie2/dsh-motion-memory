@@ -32,6 +32,49 @@ export function apply(ctx) {
   let dataVersion = 0
 
   function normWs(ws) { return String(ws || '').replace(/\\/g, '/').replace(/\/+$/, '') }
+  // 工作区主目录：DSH 0.4.0 起 Workspace.path 移除（存储升 v3，目录移到默认环境），
+  // 改问 workspaceRegistry.environments.mainDirectory(w.defaultEnvironmentId)；0.3.x 仍走 w.path。
+  function wsMainPathOf(wsReg, w) {
+    if (!w) return ''
+    if (w.path) return w.path
+    try {
+      const env = wsReg && wsReg.environments
+      if (env && typeof env.mainDirectory === 'function' && w.defaultEnvironmentId) {
+        return env.mainDirectory(w.defaultEnvironmentId) || ''
+      }
+    } catch (e) {}
+    return ''
+  }
+  // 读 settings 命名空间：0.3.x 用 settings.get(ns)；0.4.0 换成 SettingsForms（无 get），
+  // 默认模型改问 agentDefaultModel.currentSelection()，llm-pi-ai 改读 configEditor.configuration()。
+  function settingsNsVal(ns) {
+    try {
+      const svc = ctx.get('settings')
+      if (svc && typeof svc.get === 'function') {
+        const v = svc.get(ns)
+        if (v !== undefined) return v
+      }
+    } catch (e) {}
+    try {
+      if (ns === 'agent-default-model') {
+        const adm = ctx.get('agentDefaultModel')
+        const sel = adm && typeof adm.currentSelection === 'function' ? adm.currentSelection() : null
+        if (sel && sel.provider) return { provider: sel.provider, model: sel.model || '' }
+      }
+      if (ns === 'llm-pi-ai') {
+        const ce = ctx.get('configEditor')
+        if (ce && typeof ce.configuration === 'function') {
+          for (const row of ce.configuration() || []) {
+            const entry = row && row.entry
+            const id = entry && ((entry.options && entry.options.id) || entry.id)
+            if (id !== 'llm-pi-ai') continue
+            return Object.assign({}, row.inherited || {}, row.override || {})
+          }
+        }
+      }
+    } catch (e) {}
+    return undefined
+  }
   // 会话身份键：日志 agent-preset/selected 优先（经 motionMemoryApi），header 兜底
   async function ownerKeyOfSession(sid) {
     try {
@@ -78,7 +121,7 @@ export function apply(ctx) {
       const ws = ctx.get('workspaceRegistry')
       if (ws) {
         const list = ws.list()
-        if (list && list.length && list[0] && list[0].path) return list[0].path
+        if (list && list.length && list[0]) { const wp = wsMainPathOf(ws, list[0]); if (wp) return wp }
       }
     } catch (e) {}
     return undefined
@@ -94,12 +137,13 @@ export function apply(ctx) {
       if (ws) {
         const list = ws.list()
         for (const w of list || []) {
-          if (w && w.path) {
-            const p = normWs(w.path)
+          const wp = wsMainPathOf(ws, w)
+          if (wp) {
+            const p = normWs(wp)
             if (p.indexOf('.cache/运动记忆') >= 0 || p.indexOf('.cache\\运动记忆') >= 0) return p
           }
         }
-        if (list && list.length && list[0] && list[0].path) return normWs(list[0].path)
+        if (list && list.length && list[0]) { const wp = wsMainPathOf(ws, list[0]); if (wp) return normWs(wp) }
       }
     } catch (e) {}
     try {
@@ -250,7 +294,8 @@ export function apply(ctx) {
       const ws = ctx.get('workspaceRegistry')
       if (ws) {
         for (const w of ws.list() || []) {
-          if (w && w.path) push(w.path)
+          const wp = wsMainPathOf(ws, w)
+          if (wp) push(wp)
         }
       }
     } catch (e) {}
@@ -1001,15 +1046,12 @@ export function apply(ctx) {
         let defaultProvider = ''
         let defaultModel = ''
         try {
-          const settingsSvc = ctx.get('settings')
-          if (settingsSvc && settingsSvc.get) {
-            const val = settingsSvc.get('agent-default-model')
-            if (val && val.provider) {
-              defaultProvider = String(val.provider)
-              defaultModel = String(val.model || '')
-              out.defaultModel = defaultProvider + '/' + defaultModel
-              out.current = { provider: defaultProvider, model: defaultModel }
-            }
+          const val = settingsNsVal('agent-default-model')
+          if (val && val.provider) {
+            defaultProvider = String(val.provider)
+            defaultModel = String(val.model || '')
+            out.defaultModel = defaultProvider + '/' + defaultModel
+            out.current = { provider: defaultProvider, model: defaultModel }
           }
         } catch (e) { out.settingsErr = String(e) }
         try {
@@ -1037,8 +1079,7 @@ export function apply(ctx) {
               // 纯文件读取（快），快路径也读：保证"提供商+模型"两级下拉立即可用，无需探测
               let cfgModels = null
               try {
-                const settingsSvc2 = ctx.get('settings')
-                const lpi = settingsSvc2 && settingsSvc2.get ? settingsSvc2.get('llm-pi-ai') : null
+                const lpi = settingsNsVal('llm-pi-ai')
                 const pr = lpi && lpi.providers ? lpi.providers[provider] : null
                 if (pr && Array.isArray(pr.models)) {
                   cfgModels = pr.models.map(m => (typeof m === 'string' ? m : (m && (m.id || m.model)))).filter(Boolean)
