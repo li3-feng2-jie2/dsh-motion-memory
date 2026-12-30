@@ -223,6 +223,12 @@ window.__ModuleLoader__.load({
       var expandedS = React.useState('')
       var expanded = expandedS[0]
       var setExpanded = expandedS[1]
+      var officialPctS = React.useState(90)
+      var officialPct = officialPctS[0]
+      var setOfficialPct = officialPctS[1]
+      var openProvS = React.useState({})
+      var openProv = openProvS[0]
+      var setOpenProv = openProvS[1]
       var confirmS = React.useState(null)
       var confirmState = confirmS[0]
       var setConfirmState = confirmS[1]
@@ -242,6 +248,7 @@ window.__ModuleLoader__.load({
         if (Array.isArray(v.profiles)) setProfiles(ensureDefault(v.profiles))
         if (v.confirmPrefs) setPrefs(v.confirmPrefs)
         if (v.modelWindow) setModelWindow(v.modelWindow)
+        if (typeof v.officialAutoPercent === 'number') setOfficialPct(v.officialAutoPercent)
         if (v.text) setMsg(v.text)
       }
 
@@ -254,6 +261,7 @@ window.__ModuleLoader__.load({
           setProfiles(ensureDefault(v.profiles))
           setPrefs(v.confirmPrefs || {})
           setModelWindow(v.modelWindow || 128000)
+          if (typeof v.officialAutoPercent === 'number') setOfficialPct(v.officialAutoPercent)
           setBudgetDraft(String((v.compress && v.compress.budget) !== undefined ? v.compress.budget : '15000'))
         }).catch(function (e) { setMsg('读取配置失败：' + String((e && e.message) || e)) })
       }
@@ -378,6 +386,14 @@ window.__ModuleLoader__.load({
         patchLocal({ authorizedModels: list })
         saveCompress({ authorizedModels: list }, (checked ? '已授权模型 ' : '已取消授权模型 ') + provider + '/' + model)
       }
+      // 提供商全选：一次把该 provider 下全部模型加入/移出授权列表（deepseek-account 默认允许，不可改）
+      function toggleProvider(provider, ms, checked) {
+        if (saving || provider === DEFAULT_AUTH_PROVIDER) return
+        var list = authorizedOf(c).filter(function (x) { return x.provider !== provider })
+        if (checked) (ms || []).forEach(function (m) { list.push({ provider: provider, model: String(m) }) })
+        patchLocal({ authorizedModels: list })
+        saveCompress({ authorizedModels: list }, (checked ? '已授权 ' : '已取消授权 ') + provider + ' 全部 ' + ((ms || []).length) + ' 个模型')
+      }
 
       // ── 规则列表：percent 1..99 唯一，按百分比倒序保存；动作只有 auto/remind ──
       function saveRules(next, doneMsg) {
@@ -435,7 +451,8 @@ window.__ModuleLoader__.load({
         })
       }
 
-      // 模型授权列表：分组展示 DSH 模型目录里的 provider / model；deepseek-account 显示为已选且不可取消
+      // 模型授权列表：折叠列表 —— 每个提供商一行（折叠/展开 + 提供商复选框＝全选该提供商下全部模型），
+      // 展开后内嵌该提供商的模型复选框列表；deepseek-account 默认允许（显示全选且不可改）。
       function renderAuthModels() {
         var authList = authorizedOf(c)
         var authSet = {}
@@ -445,16 +462,39 @@ window.__ModuleLoader__.load({
         ;(models.providers || []).forEach(function (p) {
           var provider = String((p && p.provider) || '')
           if (!provider) return
-          var ms = Array.isArray(p.models) ? p.models : []
+          var ms = (Array.isArray(p.models) ? p.models : []).map(function (m) { return String(m) })
           if (!ms.length) return
           var isDefault = provider === DEFAULT_AUTH_PROVIDER
           if (isDefault) sawDefaultProvider = true
-          els.push(React.createElement('div', { key: 'prov-' + provider, style: { marginBottom: 8 } },
-            React.createElement('div', { style: { fontSize: 12, fontWeight: 600, marginBottom: 4 } },
-              provider + ((p.displayName && p.displayName !== provider) ? '（' + p.displayName + '）' : '') + (isDefault ? ' · 默认允许（不可取消）' : '')),
-            React.createElement('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '4px 14px' } },
-              ms.map(function (m) {
-                var model = String(m)
+          var checkedCount = 0
+          ms.forEach(function (model) { if (isDefault || authSet[provider + '\u0000' + model]) checkedCount++ })
+          var allChecked = ms.length > 0 && checkedCount === ms.length
+          var someChecked = checkedCount > 0 && !allChecked
+          // 提供商列表默认全部折叠（提供商多时不会把页面拉得很长）；点箭头或点名称展开
+          var opened = !!openProv[provider]
+          els.push(React.createElement('div', { key: 'prov-' + provider, style: { marginBottom: 6, border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 4 } },
+            React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 6, padding: '4px 8px', fontSize: 12 } },
+              React.createElement('button', {
+                style: Object.assign({}, smallBtn, { padding: '0 6px', lineHeight: '16px' }),
+                title: opened ? '折叠该提供商' : '展开该提供商',
+                onClick: function () {
+                  setOpenProv(function (prev) { var n = Object.assign({}, prev || {}); n[provider] = !opened; return n })
+                },
+              }, opened ? '▾' : '▸'),
+              React.createElement('input', {
+                type: 'checkbox', style: { width: 14, height: 14 },
+                checked: isDefault ? true : allChecked,
+                ref: function (el) { if (el) el.indeterminate = !isDefault && someChecked },
+                disabled: saving || isDefault,
+                onChange: function (e) { toggleProvider(provider, ms, !!e.target.checked) },
+                title: isDefault ? 'deepseek-account 下的模型默认允许，不能取消' : (allChecked ? '取消授权该提供商下全部模型' : '授权该提供商下全部模型'),
+              }),
+              React.createElement('span', { style: { fontWeight: 600 } },
+                provider + ((p.displayName && p.displayName !== provider) ? '（' + p.displayName + '）' : '')
+                + (isDefault ? ' · 默认允许（不可取消）' : ' · 已选 ' + checkedCount + '/' + ms.length)),
+            ),
+            opened ? React.createElement('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '4px 14px', padding: '2px 10px 8px 26px' } },
+              ms.map(function (model) {
                 var key = provider + '\u0000' + model
                 var checked = isDefault ? true : !!authSet[key]
                 return React.createElement('label', {
@@ -470,7 +510,7 @@ window.__ModuleLoader__.load({
                   model,
                 )
               }),
-            ),
+            ) : null,
           ))
         })
         if (!sawDefaultProvider) {
@@ -504,6 +544,23 @@ window.__ModuleLoader__.load({
             React.createElement('button', { style: dangerBtn, disabled: saving, title: '删除该规则', onClick: function () { deleteRule(idx) } }, '✕'),
           ))
         })
+        // 官方（DSH 原生）自动压缩阈值行：始终显示；规则里设了「自动」档时灰显不用（被规则取代），
+        // 没有 auto 档（被移除 / 未设）时恢复正常（官方阈值生效）。
+        var officialGray = hasAuto
+        rows.push(React.createElement('div', {
+          key: 'rule-official',
+          title: officialGray ? '规则里已有「自动」档：DSH 官方阈值被规则取代，不生效（灰显不用）' : '规则里没有「自动」档：DSH 官方阈值直接生效',
+          style: {
+            display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6, fontSize: 12,
+            padding: '4px 8px', borderRadius: 4,
+            border: '1px dashed var(--dsw-alias-border-l1)',
+            opacity: officialGray ? 0.5 : 1,
+          },
+        },
+          React.createElement('span', { style: { fontWeight: 600, textDecoration: officialGray ? 'line-through' : 'none' } }, String(officialPct) + '%'),
+          React.createElement('span', null, '官方自动（DSH 默认阈值）'),
+          React.createElement('span', { style: hintText }, officialGray ? '已被规则里的「自动」档取代，不用' : '当前生效（规则没有自动档）'),
+        ))
         if (!hasAuto) {
           rows.push(React.createElement('div', { key: 'rule-fallback', style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6, fontSize: 12, padding: '4px 8px', borderRadius: 4, background: 'var(--dsw-alias-bg-layer-1)', border: '1px dashed var(--dsw-alias-border-l1)' } },
             React.createElement('span', { style: { fontWeight: 600 } }, '100%'),
@@ -698,7 +755,7 @@ window.__ModuleLoader__.load({
           Section('② 模型授权', '模型授权决定「谁可以直接发起压缩」：已授权模型调用 memory_compress_commit 时不再逐次审批；未授权模型发起压缩时会弹出 DSH 内置审批（仅「本次允许 / 拒绝」，本次允许不产生持久授权）。deepseek-account（DeepSeek 账号）下的模型默认允许；其他/本地模型默认不授权，勾选后保存生效。授权只影响模型主动压缩，不改变下面的自动/提醒规则；「模型预选」是压缩时让模型取舍轮次，与授权无关。',
             renderAuthModels(),
           ),
-          Section('③ 触发与提醒', '规则按百分比从高到低排列，同一百分比只能有一条，动作只有「自动」「提醒」。提醒按当前模型上下文窗口的百分比计算：默认从 40% 开始、每 20% 提醒一次；窗口小于 128K 的模型不自动提醒。100% 非模型压缩兜底始终存在，仅在规则中没有「自动」档时显示为只读行。',
+          Section('③ 触发与提醒', '规则按百分比从高到低排列，同一百分比只能有一条，动作只有「自动」「提醒」。提醒按当前模型上下文窗口的百分比计算：默认从 40% 开始、每 20% 提醒一次；窗口小于 128K 的模型不自动提醒。列表里的「官方自动」是 DSH 原生自动压缩阈值（0.4.0 起默认 90%）：规则里有「自动」档时它被规则取代、灰显不用；移除或不设「自动」档后恢复生效。100% 非模型压缩兜底始终存在，仅在规则中没有「自动」档时显示为只读行。',
             renderRules(),
             SRow('手动命令', Check({
               checked: c.manualCommand !== false, disabled: saving,

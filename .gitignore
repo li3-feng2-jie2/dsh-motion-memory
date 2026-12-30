@@ -6,3 +6,5 @@ motion-memory.config.json
 .vs/
 # 本地维护手册：不提交、不随插件发布（见 MAINTENANCE.zh.md）
 MAINTENANCE*.md
+# release.py 打包产物（dist/ 下的 zip 与 release-notes.md）
+dist/

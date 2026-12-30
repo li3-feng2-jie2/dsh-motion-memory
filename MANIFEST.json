@@ -1,16 +1,16 @@
 {
-    "version": "0.7.1",
+    "version": "0.7.2",
     "files": {
-        "COMPAT.md": "sha256:bb9aba39f8c0fa8144f6b559f7c56eb2dec2c4f46acc502a6935e7c92d9090cd",
+        "COMPAT.md": "sha256:20fd14f8e1d7f1f0bc227f9dfb7a093cbfda71382e1496c3817a7e30c270d0f5",
         "LICENSE": "sha256:94a3e788ddff3370d7274338c3e811eb1bb00e4d6614cb6b2dd645324f2d4d17",
-        "README.md": "sha256:801c4202ccf0574b65dca67674f3569d5e43af35a72d7ac397d4a850ac295a56",
+        "README.md": "sha256:ff258bf8017bbd31a18e7a462134ed9038340d5811dc34502c322fdaed76cc96",
         "SETTINGS.md": "sha256:2a7eef269c6b6c506009103563e851e5dd9bff5c1bdba7700f3c4f77b68c30c7",
-        "compat.json": "sha256:2a3fee86b1e1805819953f84d0b8c51ab60e0e3444b694183a51b8b64bb0df62",
+        "compat.json": "sha256:a901af6f1eb103083af3afaedd5fba7d47d8f56ba04900e1b3431b803ad7c0d8",
         "cordis.patch.yml": "sha256:9e109b18d79f90c23a189d9f3283a64c5e3113565632901716b66980ce622eb4",
         "locale/en.json": "sha256:48d67e6294185de904b847d1663ef26d5be35b2421eaec34aa3b35f295fd0e08",
         "locale/zh.json": "sha256:f1868dffaeaa698b08db3164bf8f09b917b591b4cbecda57409ba875656af34f",
-        "mm-compress/client.js": "sha256:1fb4174a436f209666969b35706992f465a136274d14a391e723fe8b41988cf3",
-        "mm-compress/index.js": "sha256:f163e03a32c6b4095af8847e8f067be8ebd2cb1307527ea1db06ea937fa625ee",
+        "mm-compress/client.js": "sha256:d6a03f6f7c1ce31ac86f89aa442af9708fcd93ce4f99e06be06065c9aa0d4018",
+        "mm-compress/index.js": "sha256:95d8bb31637273928476da1cbd0025d243b14078b4a0225c18965cbb6abee323",
         "mm-compress/locale/en.json": "sha256:1c403c6af3f7dbef71d2bd00698e4ec9f91b421fefc63363d0c5811b86b4282b",
         "mm-compress/locale/zh.json": "sha256:92b93c6e504b1f470a22c05912852ecb23f4f0e69af13567a29ebf11c5081d31",
         "mm-compress/package.json": "sha256:0533070c903125b6064e8909d181067bb68f769144a91e886d18d9ae5f530cd4",
@@ -29,7 +29,7 @@
         "motion-memory-modules/chat-sessions.mjs": "sha256:a54233396dd6a5e3824981d747a8a2093b19b64cad01bbaf3c5e143e046b570b",
         "motion-memory-modules/chunker.mjs": "sha256:e834518cd8590da71a4c078e0b119bc51955469a2b65a11212abac4f846f4104",
         "motion-memory-modules/compat.mjs": "sha256:807dff549ccb34d44e16c59f588311b5f35a6b7152aa233a757e6ace2ed223f3",
-        "motion-memory-modules/compress-backend.mjs": "sha256:615b5ff9b5522d58d35caada9f8e18c3b11cf92482d833ee0be58838d41a7b49",
+        "motion-memory-modules/compress-backend.mjs": "sha256:39ee0bbb7e2a2b47efd1510c593bf7c8be220da2d5a2f4acc752d88b7d3dd849",
         "motion-memory-modules/compress-model.mjs": "sha256:c9fde4a2d555b87a6610e6251c5cf0585ef845a7f9b2ed05248fe5611bafe1bb",
         "motion-memory-modules/compress-plan.mjs": "sha256:e56cb7ec44269dc54d633b939de11f994734b32c24e69c9e88c109495dd4240c",
         "motion-memory-modules/context-rules.mjs": "sha256:ae8b81d13200ffdf07e36ad2c65c87242c0583e0daadd1c4fadaf0dc9214016e",
@@ -56,6 +56,6 @@
         "motion-memory-modules/update.mjs": "sha256:8c019514dd27901711919da513f809709b64377260cff52a16a5ae2642c638e4",
         "motion-memory-modules/usage-attrib.mjs": "sha256:a059d1e26a6496c700be8ec9859a5a53ea3d1739990f167203e8407cc7ef64ed",
         "motion-memory-modules/write.mjs": "sha256:b8b6c497e4f1cb473930cb080583900b86f80c442e69e5cbf46e06930b5f9c2e",
-        "motion-memory.js": "sha256:3a3b7d8f5574714154fea456d7ff40d6d2efdfd799e420bd449a66daa1c67924"
+        "motion-memory.js": "sha256:4d5cd97337801a7d557fe6e741e4cf48dd6860ca90e5b9454b617fb8e0618ba0"
     }
 }

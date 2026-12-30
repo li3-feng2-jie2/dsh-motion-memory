@@ -1,12 +1,13 @@
-# 运动记忆（Motion Memory）v0.7.1
+# 运动记忆（Motion Memory）v0.7.2
 
-> 适配 DSH **0.4.0-rc.1**（桌面版）——v0.7.1 适配 0.4.0-rc.1 接口变化（`Workspace.path` 移除改读默认环境主目录、`settings` 改 SettingsForms 后默认模型/模型目录改走 `agentDefaultModel` + `configEditor`、压缩规则按 `minSummaryTokens` 钳制、压缩后端接管全部 preset 实例）；v0.7.0 跨会话记忆重整（实验性）+ 设置页清理：周期总结线索模式、`memory_organize`、`memory_chat`（WorkBuddy/千问办公）、强度半衰期与归档双门槛；v0.6.6 修工具配对校验（压缩选区在孤儿 tool/result 上误判失败）；v0.6.5 修 `surfaceOp` 字段变更；v0.6.4 起修复界面通道；同时兼容 0.3.x / 0.2.x。
+> 适配 DSH **0.4.0-rc.1**（桌面版）；同时兼容 0.3.x / 0.2.x。
 > DeepSeek Harness（DSH）插件。**两个主力功能**：同会话**上下文压缩**、**会话/轮次查询**。
 > 跨会话记忆仍保留，但属于**初版 / 实验性**方案，不重点维护——**部分功能可用、效果尚可（关键词/事件/记忆面板/会话查询）**，周期总结与自动整理依赖模型质量、无法保证结果，建议当辅助，不要当唯一记忆源。
 >
-> **v0.7.0 实验性新增**：周期总结「线索模式」（只给会话/关键词/事件坐标、按 100k tokens 分批；产出【详情记录（会话）】，可用 `memory_query open=` + `openTurn` 查回原会话找线索）、`memory_organize` 申请整理（自动允许/模型授权）、关键词更新自动累积 `会话@轮次:步` 指向。**实验性内容，模型结果不保证**，详见下文。
->
-> **v0.7.1 适配与修复**：DSH 0.4.0-rc.1 起 Workspace 不再带 `path`（改读 `environments.mainDirectory(defaultEnvironmentId)`）、`settings` 服务不再提供 `get(ns)`（默认模型改问 `agentDefaultModel.currentSelection()`，`llm-pi-ai` 模型目录改读 `configEditor.configuration()`，保留旧接口兼容）、自动压缩新增 `minSummaryTokens` 校验（插件按模型窗口钳制 auto 档阈值并抬 headroom）；自动压缩修复只接管首个 compaction 实例的问题（全量接管全部 preset 实例，并在 pre-step 补装懒挂载实例）。
+> **v0.7.2 更新**：
+> - **模型预选改在会话中执行**：`/mmcompact model` 不再后台旁路调用，而是向当前会话投一条指令，由会话主模型用 `memory_turn_mark` + `memory_compress_commit` 完成取舍；旧版 DSH 没有 `followup` 时仍回退旁路调用。
+> - **预选参数修正**：模型取当前会话正在用的（不再用全局默认）；DeepSeek 系关闭思考（`reasoningEffort: 'off'`）避免思考 token 吃掉 JSON 额度，输出上限按候选量留余量；缓存键补上模型 / 预算 / 窗口 / 事件指纹，「预演 → 执行」仍可命中缓存。
+> - **设置页「会话压缩」**：触发规则列表显示**官方自动档百分比**（读 DSH 当前阈值，默认 90%；已被规则里的「自动」档取代时灰显，没有自动档时恢复生效并回落到官方阈值）；授权模型区改为**按提供商折叠的列表**（默认全部折叠），提供商复选框可一键全选该提供商内的模型。
 
 ## 安装
 
@@ -28,8 +29,8 @@
 - **开启**：设置页 →「会话压缩」→ 后端切到 `digest`（默认 `native` 不走本插件）。
 - **三种方案**（`compress.mode`）：`dynamic`（默认，按轮次预算分配全文/折一行/丢弃）、`trunc-dynamic`、`trunc`。
 - **两步走**：`memory_turn_mark` 标 `fold`（折一行）/ `keep`（全文保留）/ `precis`（重述省预算，可跳过）→ `memory_compress_commit` 提交；**默认 `dryRun=true` 只预演**，`dryRun=false` 才写。
-- **自动触发**：DSH 每步前量占用，达到 `thresholdRatio`（默认 0.8）调压缩引擎（0.3.0 起 compaction 按 preset 隔离、每 preset 一个实例，插件全部接管并在每步前节流补装新挂载实例）；`backend=digest` 时那次产物就是本插件的轮次摘录。
-- **手动**：`/mmcompact`——留空直接压并写入，`plan` 只预演，`status` 看配置，数字＝本次临时预算。
+- **自动触发**：DSH 每步前量占用，达到 `thresholdRatio`（DSH 0.4.0 官方默认 0.9）调压缩引擎（0.3.0 起 compaction 按 preset 隔离、每 preset 一个实例，插件全部接管并在每步前节流补装新挂载实例）；`backend=digest` 时那次产物就是本插件的轮次摘录。
+- **手动**：`/mmcompact`——留空直接压并写入，`plan` 只预演，`status` 看配置，`model` 让会话模型先做轮次取舍，数字＝本次临时预算。
 - 产物保留「■ 轮次 a-b」索引，配合下面的查询定位。
 
 ## 二、会话查询（主力）

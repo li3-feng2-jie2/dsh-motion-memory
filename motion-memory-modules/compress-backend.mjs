@@ -374,7 +374,7 @@ export function installDigestBackend(options) {
  * `engine.config.thresholdRatio`（默认 0.8）算阈值。插件的 compress.rules 要让
  * 用户自定义的 auto 档真正生效，必须改这个判断。最小安全边界：
  *   - 只拦 trigger==='pressure'；context-overflow（100% 非模型兜底）原样转调原生。
- *   - 没有 auto 档 → 直接返回 null（不触发规则自动压缩；溢出兜底仍在原生路径）。
+ *   - 没有 auto 档 → 不接管，回落 DSH 原生阈值（官方百分比生效；溢出兜底仍在原生路径）。
  *   - 模型切换走原生 `compactPressure(agent, switched, signal, true)`，不经过这里，
  *     因此保留 DSH 自己的阈值与失败语义（不会因调高 auto 档导致切模型失败）。
  *   - 原生 compactPressure 在第一次 await 之前就读取 this.config 并算出 policy；
@@ -410,7 +410,8 @@ export function installRuleBackend(options) {
     if (!enabled) return origCompactIfNeeded(agent, trigger, signal)
     let pct = null
     try { pct = autoThresholdPercent(normalizeCompressRules(getRules())) } catch (e) {}
-    if (pct === null) return null
+    // 规则里没有「自动」档（被移除/未设）→ 不接管，回落 DSH 原生阈值（官方百分比生效）
+    if (pct === null) return origCompactIfNeeded(agent, trigger, signal)
     const engineCfg = engine.config
     if (!engineCfg || typeof engineCfg !== 'object' || typeof engineCfg.thresholdRatio !== 'number') {
       // 引擎配置形状变了 → 不猜，沿用原生判断

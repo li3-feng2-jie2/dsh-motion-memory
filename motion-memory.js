@@ -2222,7 +2222,8 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
   // ── 压缩前的「模型预选」（allowModelCompress / 命令 model / 工具 args.model）──
   //   让模型对候选轮次给出 fold / keep / precis；没列出的轮次仍按方案自动分配。
   //   手动标记优先：只补空白，不覆盖 memory_turn_mark 的结果。
-  //   结果按 sid + 事件数 + 模式缓存 10 分钟（先预演再执行常连着跑，别烧两遍 token）。
+  //   结果缓存 10 分钟：键 = sid + 事件指纹(数量+末条 seq/time) + 模式 + 预算 + 保底轮数 + 模型
+  //   （先预演再执行常连着跑，别烧两遍 token；任一输入变了即不命中）。
   const modelSelectCache = new Map()
   function selectLine(info) {
     if (!info) return ''
@@ -2260,12 +2261,20 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
       const pv = String(meta.modelProvider || '')
       const mn = String(meta.modelName || '')
       const adm = resolveModelConfig()
-      if (pv && mn) mc = { provider: pv, model: mn, outputTokens: 1200, extraJson: adm && adm.extraJson }
-      else if (adm && adm.provider && adm.model) mc = { provider: adm.provider, model: adm.model, outputTokens: 1400, extraJson: adm.extraJson }
+      if (pv && mn) mc = { provider: pv, model: mn, outputTokens: 2400, extraJson: adm && adm.extraJson }
+      else if (adm && adm.provider && adm.model) mc = { provider: adm.provider, model: adm.model, outputTokens: 2800, extraJson: adm.extraJson }
     } catch (e) { mc = null }
     if (!llm || !mc) return { ok: false, reason: '没有可用模型（会话模型与管理模型都取不到）' }
 
-    const ck = String(sid || '') + '/' + events.length + '/' + String(cp.mode || '')
+    // 缓存键：结果取决于这些输入，任一变化都不能复用（换模型 / 临时预算 / 保留轮数都会换答案）；
+    // 事件只取 长度+末条 seq/time 作指纹（日志 append-only，长度变即失效）。
+    const evLast = events.length ? events[events.length - 1] : null
+    const evTail = evLast ? (String(evLast.seq || '') + ':' + String(evLast.time || '')) : ''
+    const ck = [
+      String(sid || ''), String(events.length), evTail,
+      String(cp.mode || ''), String(cp.budget || ''), String(cp.fullCap || ''),
+      String(mc.provider || ''), String(mc.model || ''),
+    ].join('|')
     const hit = modelSelectCache.get(ck)
     if (hit && Date.now() - hit.at < 10 * 60 * 1000) {
       const m0 = mergeSelectMarks(baseMarks, hit.list)
@@ -2286,6 +2295,11 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
           source: { kind: 'motion-memory', plugin: 'motion-memory' },
         }],
       }
+      // DeepSeek 系路由不传 reasoningEffort 时默认 high（llm-deepseek/serialize.ts）：
+      // 思考 token 与正文共用 maxTokens，思考会先把预算吃光，预选 JSON 被截成半句
+      // → parseSelectReply 解析不出 → 回退自动分配（表现为 /mmcompact model 像没生效）。
+      // 预选只要一段短 JSON，显式关思考；extraJson 在下面覆盖，高级设置里显式配的 effort 仍优先。
+      if (/deepseek/i.test(String(mc.provider || ''))) streamOpts.reasoningEffort = 'off'
       if (mc.extraJson && typeof mc.extraJson === 'object') {
         try { Object.assign(streamOpts, JSON.parse(JSON.stringify(mc.extraJson))) } catch (e) {}
       }
@@ -2844,6 +2858,33 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
   //   无参＝真写入；plan＝只预演；status＝看配置；model＝模型先重排；trunc＝换方案；数字＝临时预算。
   //   命令返回本身就是会话里的一步可见输出，不写进模型上下文。
   //   （原 /mmcompress 与它功能重复，已合并入这里，不再单独注册。）
+  // 模型预选＝在会话中拉起模型：/mmcompact model 不再旁路调 llm.stream，而是向本会话投一条用户消息
+  // （agent.followup 会新开一轮），由会话里的主模型（带系统提示/工具/上下文）自己用 memory_turn_mark
+  // 标记较早轮次，再 memory_compress_commit 提交。followup 不可用（旧版 DSH）时才回退旁路调用。
+  async function buildInSessionSelectMessage(sid, meta) {
+    let cands = []
+    try {
+      const events = (await readSessionEvents(sid)) || []
+      const idx = buildTurnIndex(events)
+      const cp = compressParams(meta)
+      cands = selectCandidateTurns(idx, { tailKeep: Math.max(1, Number(cp.fullCap) || 5), maxTurns: 120 })
+    } catch (e) {}
+    const lines = [
+      '<system-reminder>',
+      '运动记忆·压缩指令（用户在输入框执行了 /mmcompact model）：本次压缩采用「模型预选」——由会话里的你（当前主模型）来挑选较早轮次怎么压。',
+      cands.length ? ('候选轮次：' + cands.join(', ')) : '候选轮次：较早的轮次（按每轮开头的「轮次 N」编号）。',
+      '做法：',
+      '1) 对候选轮次用 memory_turn_mark 标记其一：op=fold（已废弃/不必回看，折成一行）｜op=keep（必须保留全文）｜op=precis（太长，用 ≤60 字重述）。',
+      '2) 全部标完后调用 memory_compress_commit(dryRun=false) 提交压缩；想先看计划可先 dryRun=true 预演。',
+      '只做这一件事，不要提问、不要解释；完成后用一两句话报告结果。',
+      '</system-reminder>',
+    ]
+    return createUserMessage({
+      content: [{ type: 'text', text: lines.join('\n') }],
+      source: { kind: 'motion-memory', plugin: 'motion-memory', form: 'notice', summary: 'mmcompact-model 指令' },
+    })
+  }
+
   const MM_COMPACT_CMD = 'mmcompact'
   function registerCompactCommand() {
     ctx.inject(['commands'], (cmdCtx) => {
@@ -2860,15 +2901,41 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
             try { sid = String((agent && (agent.id || (agent.session && agent.session.id))) || '') } catch (e) {}
             if (!sid) return { kind: 'error', text: '压缩不可用：取不到当前会话 id' }
             const meta = { session: sid, _execAgent: agent, toolContext: MM_COMPACT_CMD }
+            // 模型取「当前会话正在用的」：会话最近一次 request header 的 config（会话里切过模型也跟随）；
+            // 还没发过请求的新会话（header 为空）才回退到全局默认模型 agentDefaultModel。
             try {
-              const adm = ctx.get('agentDefaultModel')
-              const sel = adm && typeof adm.currentSelection === 'function' ? adm.currentSelection() : null
-              if (sel) { meta.modelProvider = String(sel.provider || ''); meta.modelName = String(sel.model || '') }
+              const h = agent && agent.session && typeof agent.session.requestHeader === 'function'
+                ? agent.session.requestHeader() : null
+              const w = h && h.config
+              if (w && w.provider && w.model) {
+                meta.modelProvider = String(w.provider); meta.modelName = String(w.model)
+              }
             } catch (e) {}
+            if (!meta.modelProvider || !meta.modelName) {
+              try {
+                const adm = ctx.get('agentDefaultModel')
+                const sel = adm && typeof adm.currentSelection === 'function' ? adm.currentSelection() : null
+                if (sel) { meta.modelProvider = String(sel.provider || ''); meta.modelName = String(sel.model || '') }
+              } catch (e) {}
+            }
             const parsed = parseCompressArgs(invocation && invocation.rawInput, false)
             if (parsed.error) return { kind: 'error', text: parsed.error + '\n用法：/mmcompact [plan|status|model|trunc|预算数字]（留空＝直接压缩）' }
             const args = parsed.args || { dryRun: false }
             if (args.status) return { kind: 'success', text: compressStatusText(meta) }
+            // `/mmcompact model` → 在会话中拉起模型：投一条指令消息，由会话里的主模型自己标记 + 提交；
+            // 旧版 DSH 没有 agent.followup 时才回退到原来的旁路调用。
+            if (args.model === true && args.noModel !== true && agent && typeof agent.followup === 'function') {
+              try {
+                const msg = await buildInSessionSelectMessage(sid, meta)
+                agent.followup(msg)
+                return {
+                  kind: 'success',
+                  text: '已把模型预选指令发给会话模型（下一轮内执行：先用 memory_turn_mark 标记较早轮次，再 memory_compress_commit 提交压缩）。',
+                }
+              } catch (e) {
+                try { if (ctx.logger && typeof ctx.logger.warn === 'function') ctx.logger.warn('motion-memory: /mmcompact model 会话内拉起失败，回退旁路调用：' + String((e && e.message) || e)) } catch (e2) {}
+              }
+            }
             const r = await memCmdCompressCommit(args, meta)
             return { kind: r && r.ok ? 'success' : 'error', text: String((r && r.text) || '（无输出）') }
           } catch (e) {
@@ -3590,6 +3657,15 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
               rule: !!(it.engine && it.engine.__mmRuleBackend === true),
             }))
             const done = list.filter(x => x.patched).length
+            // DSH 官方（原生）自动压缩阈值：规则里没有「自动」档时由它生效
+            let officialRatio = null
+            try {
+              const pick0 = (eng) => (eng && eng.config && typeof eng.config.thresholdRatio === 'number' ? eng.config.thresholdRatio : null)
+              officialRatio = pick0(f.engine)
+              if (officialRatio === null) {
+                for (const it of all) { officialRatio = pick0(it.engine); if (officialRatio !== null) break }
+              }
+            } catch (e) {}
             return {
               ok: list.length > 0,
               count: list.length,
@@ -3598,6 +3674,8 @@ agents: { type: 'boolean', description: 'true 时列出智能体记忆概览（�
               via: f.via,
               names: (f.names || []).slice(0, 16),
               engines: list,
+              officialRatio,
+              officialPercent: officialRatio === null ? null : Math.round(officialRatio * 100),
             }
           } catch (e) {
             return { ok: false, count: 0, patchedCount: 0, patched: false, via: '', names: [], engines: [], error: String((e && e.message) || e) }

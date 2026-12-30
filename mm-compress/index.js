@@ -317,6 +317,20 @@ export function apply(ctx) {
     }
   }
 
+  // DSH 官方（原生压缩引擎）的自动压缩阈值百分比：规则里没有「自动」档时它生效，有 auto 档时被规则取代。
+  // 从主插件的 compressEngine() 读引擎实际 config.thresholdRatio（DSH 0.4.0 默认 0.9 → 90%）。
+  function officialAutoPercent() {
+    try {
+      const api = ctx.get('motionMemoryApi')
+      if (api && typeof api.compressEngine === 'function') {
+        const e = api.compressEngine()
+        if (e && typeof e.officialRatio === 'number' && e.officialRatio > 0) return Math.round(e.officialRatio * 100)
+        if (e && typeof e.officialPercent === 'number') return Math.round(e.officialPercent)
+      }
+    } catch (e) {}
+    return 90
+  }
+
   function view(cfg) {
     const adm = cfg.admin && typeof cfg.admin === 'object' ? cfg.admin : {}
     const w = Number(adm.contextTokens) || 128000
@@ -325,6 +339,7 @@ export function apply(ctx) {
       profiles: Array.isArray(cfg.profiles) ? cfg.profiles : [],
       confirmPrefs: sanitizePrefs(cfg.confirmPrefs),
       modelWindow: w,
+      officialAutoPercent: officialAutoPercent(),
     }
   }
 
